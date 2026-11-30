@@ -591,6 +591,16 @@ On the WD7500AADS disks of the test NAS, neither CHECK POWER MODE, SMART
 READ DATA nor drivetemp spins up a disk in standby (`hdparm -C` stays
 `standby`); other disks may differ, hence the power check.
 
+**Spin-down.** These disks never use their own standby timer (`hdparm -S`,
+still set by S95diet and the interface): even with 1 minute and no access at
+all, they stay `active/idle`. `padre-fan` therefore does it: every round
+(PERIOD) it reads `/sys/block/sdX/stat` of each SATA disk (never the USB
+stick); once the counters have not moved for `SPINDOWN_MIN` minutes
+(`/etc/diet.conf`), `hdparm -y` and a line in the system log ("sda: standby
+after 30 min without access"). A disk running a SMART self-test
+(`selftest=15` in `/var/run/smart.sdX`) is left alone. Checked on the NAS
+(2 min: both disks in standby, kept there by the temperature readings).
+
 Test on the PC: `sh package/smart-lite/tests/test.sh` (sample sectors,
 made-up serial number).
 

@@ -5,6 +5,7 @@
 # (/sys/class/hwmon/hwmonN/temp1_input, millidegrees). The setpoint is written
 # on every round: padre_hwmon goes back to full speed after 5 min without one.
 . /etc/fan.conf
+SPINDOWN_MIN=$(sed -n 's/^SPINDOWN_MIN=\([0-9]*\).*/\1/p' /etc/diet.conf 2>/dev/null)
 H=/proc/sys/dev/hwmon
 HOT=0
 
@@ -17,6 +18,27 @@ disks() {	# hottest disk temperature (°C), 0 if unknown
 		[ $t -gt $max ] && max=$t
 	done
 	echo $max
+}
+
+# Disk spin-down done here: the Duo's WD disks never use their own standby
+# timer (hdparm -S, set by S95diet), but stay in standby once sent there
+# (and CHECK POWER MODE, SMART from diet-hwmon and drivetemp do not wake them).
+# A SATA disk whose /sys/block counters have not moved for SPINDOWN_MIN
+# minutes is put in standby (hdparm -y); the USB stick is left alone.
+spindown() {
+	[ "${SPINDOWN_MIN:-0}" -gt 0 ] 2>/dev/null || return 0
+	for b in /sys/block/sd*; do
+		d=${b##*/}
+		case $(readlink -f $b/device) in */ata*) ;; *) continue ;; esac
+		s=$(cat $b/stat)
+		eval "p=\${S_$d:-}; n=\${N_$d:-0}"
+		# a SMART self-test runs without block I/O (diet-hwmon: selftest=15)
+		if [ "$s" = "$p" ] && ! grep -q 'selftest=15' /var/run/smart.$d 2>/dev/null; then n=$((n + PERIOD)); else n=0; fi
+		eval "S_$d=\$s; N_$d=\$n"
+		if [ $n -ge $((SPINDOWN_MIN * 60)) ] && hdparm -C /dev/$d 2>/dev/null | grep -q active; then
+			hdparm -y /dev/$d >/dev/null 2>&1 && logger -t padre-fan "$d: standby after $SPINDOWN_MIN min without access"
+		fi
+	done
 }
 
 while true; do
@@ -46,5 +68,6 @@ while true; do
 		HOT=0
 	fi
 	echo "temp=$T disks=$DT fan=$(cat $H/fan_0 2>/dev/null) pwm=$P" > /var/run/fan.state
+	spindown
 	sleep $PERIOD
 done
