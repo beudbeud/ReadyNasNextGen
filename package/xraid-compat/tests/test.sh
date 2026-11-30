@@ -617,6 +617,52 @@ XP=$T/rq; python3 "$HERE/make-images.py" "$XP" clean > /dev/null; blank "$XP/sda
 "$XS" --identify "$T/id.bin" replace "$XP/sdb.img" "$XP/sda.img" 1 > /dev/null; rc=$?
 check "xraid-sb replace: a disk taken out while the NAS was off (still online in the superblock) is replaced too" "[ $rc = 0 ] && sbq '$XP/sdb.img' 'st(1) == 8 and (be(0x88), be(0x8C), be(0x90)) == (1, 1, 1)'"
 
+# ---------- vertical expansion: both disks replaced by larger ones ----------
+# bigger DIR NEW OTHER: the member NEW (OTHER survives) replaced by a disk twice as
+# big holding the same sections (the copy done), its old end (superblocks, WGam)
+# left as garbage in the middle
+bigger() { "$XS" fail "$1/$3" > /dev/null; cp --sparse=always "$1/$2" "$T/bg.img"; truncate -s $((16777216 * 512)) "$T/bg.img"; mv "$T/bg.img" "$1/$2"; }
+XE=$T/xe; python3 "$HERE/make-images.py" "$XE" clean > /dev/null
+h=$(md5sum "$XE"/*.img); "$XS" expand "$XE/sda.img" "$XE/sdb.img" 2>/dev/null; rc=$?
+check "xraid-sb expand: refused when the disks are not larger than the X-RAID, nothing written" "[ $rc = 1 ] && [ \"\$(md5sum '$XE'/*.img)\" = \"$h\" ]"
+bigger "$XE" sda.img sdb.img; "$XS" --identify "$T/id.bin" replace "$XE/sdb.img" "$XE/sda.img" 1 > /dev/null && "$XS" rebuilt "$XE/sdb.img" "$XE/sda.img" > /dev/null
+h=$(md5sum "$XE"/*.img); "$XS" expand "$XE/sda.img" "$XE/sdb.img" 2>/dev/null; rc=$?
+check "xraid-sb expand: refused with one disk larger only, nothing written" "[ $rc = 1 ] && [ \"\$(md5sum '$XE'/*.img)\" = \"$h\" ] && sbq '$XE/sda.img' 'be(0x20) == 8388608 - 0x5000 and be(0x2D8) == 16777216 - 0x5000'"
+bigger "$XE" sdb.img sda.img; "$XS" --identify "$T/id.bin" replace "$XE/sda.img" "$XE/sdb.img" 2 > /dev/null && "$XS" rebuilt "$XE/sda.img" "$XE/sdb.img" > /dev/null
+cp --sparse=always "$XE/sda.img" "$T/xe-sda.img"; cp --sparse=always "$XE/sdb.img" "$T/xe-sdb.img"
+J=$("$R/bin/xraid-info" --json "$XE/sda.img" "$XE/sdb.img")
+check "xraid-info: both disks larger and online: grow = the size an expansion gives" "js 'j[\"grow\"] == 16777216 - 0x5000'"
+"$XS" expand "$XE/sda.img" "$XE/sdb.img" > /dev/null; rc=$?
+V2=$((16777216 - 0x5000))
+sbq "$XE/sda.img" "all(c == s for c in cs) and be(0x20) == $V2 and be(0x48) == $V2 - 2 and be(0x838) == $V2 - 4096000 - 2 and be(0x818) == 4096000 and be(0x2D8) == $V2 and be(0x358) == $V2 and (be(0x88), be(0x8C), be(0x90), be(0x94), be(0x84) & 1) == (2, 2, 0, 0, 0) and st(1) == 1 and st(2) == 1 and all(x[7] == 0 and x[4] == 3 for x in sec) and s[0x1460:0x14E0] == s[0x280:0x300]"; r1=$?
+sbq "$XE/sdb.img" "all(c == s for c in cs) and s[0x1460:0x14E0] == s[0x300:0x380] and head[0x1C0:0x200] == s[0x318:0x358]"; r2=$?
+check "xraid-sb expand: V, l_size, the last section and both disk sizes to the new visible size; both online, in use, every section to copy again; the base's p_table = its new MBR" "[ $rc = 0 ] && [ $r1 = 0 ] && [ $r2 = 0 ]"
+python3 - "$XE/sdb.img" "$XE/sda.img" $V2 > "$T/xe.parts" <<'EOF'
+import struct, sys
+b, m, v = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def sec(p, lba):
+    f = open(p, "rb"); f.seek(lba * 512); return f.read(512)
+le = lambda s, o: struct.unpack_from("<I", s, o)[0]
+mbr = sec(b, 0); p3 = [mbr[0x1BE + 16 * i: 0x1CE + 16 * i] for i in range(4) if mbr[0x1BE + 16 * i + 4] == 5][0]
+s3 = le(p3, 8); e1 = sec(b, s3); p5e = s3 + le(e1, 0x1BE + 8) + le(e1, 0x1BE + 12)
+e2 = sec(b, p5e); p6s = (p5e + 1 + 7) // 8 * 8
+ok = (s3 + le(p3, 12) == v and e1[0x1CE + 4] == 5 and le(e1, 0x1CE + 8) == p5e - s3 and le(e1, 0x1CE + 12) == v - p5e
+      and e2[0x1BE + 4] == 0x8E and le(e2, 0x1BE + 8) == p6s - p5e and le(e2, 0x1BE + 12) == v - p6s and e2[510:] == b"\x55\xaa"
+      and sec(m, s3) == e1 and sec(m, p5e) == e2 and not any(sec(m, 0)))
+print(p6s, s3, p5e, "ok" if ok else "BAD")
+EOF
+check "xraid-sb expand: p3 up to V', a link in p5's EBR, a new 8e logical partition after p5 (EBRs on both disks, the mirror's sector 0 still zero)" "grep -q ' ok\$' '$T/xe.parts'"
+J=$("$R/bin/xraid-info" --json "$XE/sda.img" "$XE/sdb.img")
+check "xraid-sb expand: xraid-info finds 4 partitions inside the sections, only the in-use reasons, nothing more to grow" "js 'j[\"grow\"] == 0 and len(j[\"partitions\"]) == 4 and all(p[\"section\"] >= 0 for p in j[\"partitions\"]) and set(r[\"code\"] for r in j[\"reasons\"]) <= {\"sync_in_progress\", \"unclean_shutdown\"}'"
+h=$(md5sum "$XE"/*.img); "$XS" expand "$XE/sda.img" "$XE/sdb.img" > "$T/xe2" 2>&1; rc=$?
+check "xraid-sb expand again: already done, nothing written" "[ $rc = 0 ] && grep -q 'already expanded' '$T/xe2' && [ \"\$(md5sum '$XE'/*.img)\" = \"$h\" ]"
+# stopped after the partition tables: the next run writes the superblocks
+read -r p6s s3 p5e _ < "$T/xe.parts"
+for l in 0 $s3 $p5e; do dd if="$XE/sdb.img" of="$T/xe-sdb.img" bs=512 skip=$l seek=$l count=1 conv=notrunc 2>/dev/null; done
+for l in $s3 $p5e; do dd if="$XE/sda.img" of="$T/xe-sda.img" bs=512 skip=$l seek=$l count=1 conv=notrunc 2>/dev/null; done
+"$XS" expand "$T/xe-sda.img" "$T/xe-sdb.img" > /dev/null; rc=$?
+check "xraid-sb expand after a stop between the tables and the superblocks: finished, same superblocks (ctime aside)" "[ $rc = 0 ] && [ -z \"\$(python3 '$HERE/sb.py' diff '$XE/sda.img' '$T/xe-sda.img' | tr ',' '\n' | grep -v '^0x1[89ab]\$' | grep .)\" ]"
+
 # nas-raid replace: the SATA channel of a disk from its SCSI host
 for d in sda:0 sdb:1; do mkdir -p "$T/hosts/host${d#*:}/target/x" "$R/sys/block/${d%:*}.img"; ln -sfn "$T/hosts/host${d#*:}/target/x" "$R/sys/block/${d%:*}.img/device"; done
 XN=$T/rn; python3 "$HERE/make-images.py" "$XN" clean > /dev/null; "$XS" fail "$XN/sdb.img" > /dev/null; blank "$XN/sda.img"
@@ -654,6 +700,32 @@ DISKS="$XG/sda.img $XG/sdb.img"; nr replace "$XG/sda.img" --confirm REPLACE --ye
 mdstat '[_U]'; : > "$T/cmd.log"; echo "/dev/mapper/c-c /c ext4 rw 0 0" > "$R/proc/mounts"; nr watch 2>/dev/null >/dev/null; : > "$R/proc/mounts"; mdstat '[UU]'
 check "the source fails during the rebuild: nothing recorded on the incomplete new disk, read-only (resync_base_failed)" "! grep -q 'xraid-sb fail' '$T/cmd.log' && grep -q '^base_failed' '$R/var/lib/nas-raid/xraid-resync' && grep -q resync_base_failed '$R/var/run/nas-raid.mode'"
 nr unmount 2>/dev/null >/dev/null
+# nas-raid expand: both disks of a healthy X-RAID replaced by larger ones
+rm -f "$R/var/lib/nas-raid/xraid-resync" "$R/var/lib/nas-raid/xraid-dirty"
+XW=$T/xw; python3 "$HERE/make-images.py" "$XW" clean > /dev/null
+bigger "$XW" sda.img sdb.img; "$XS" --identify "$T/id.bin" replace "$XW/sdb.img" "$XW/sda.img" 1 > /dev/null && "$XS" rebuilt "$XW/sdb.img" "$XW/sda.img" > /dev/null
+bigger "$XW" sdb.img sda.img; "$XS" --identify "$T/id.bin" replace "$XW/sda.img" "$XW/sdb.img" 2 > /dev/null && "$XS" rebuilt "$XW/sda.img" "$XW/sdb.img" > /dev/null
+# simulated LVM: 3 free extents (the snapshot reserve); vgextend adds 40, lvextend takes 37
+stub lvm 'case "$1" in lvs) echo "  c";; vgs) cat "'"$T"'/lvm.free";; pvs) [ -e "'"$T"'/lvm.pv" ] && echo "  c";; vgextend) touch "'"$T"'/lvm.pv"; echo 43 > "'"$T"'/lvm.free";; lvextend) echo 3 > "'"$T"'/lvm.free";; esac'
+stub resize2fs '[ -e "'"$T"'/rs.fail" ] && exit 1; exit 0'
+echo 3 > "$T/lvm.free"; rm -f "$T/lvm.pv"
+printf 'XRAID_RW=yes\nSAMPLES=0\n' > "$R/etc/nas-raid.conf"; DISKS="$XW/sda.img $XW/sdb.img"
+nr mount 2>/dev/null >/dev/null
+h=$(stat -c %Y "$XW"/*.img); : > "$T/cmd.log"; nr expand > "$T/ex1" 2>&1; rc=$?
+check "nas-raid expand: refused without confirmation, nothing written (xraid-sb in dry run only)" "[ $rc != 0 ] && grep -q 'confirmation required' '$T/ex1' && ! grep -q '^xraid-sb expand' '$T/cmd.log' && grep -q '^xraid-sb --dry-run expand' '$T/cmd.log' && [ \"\$(stat -c %Y '$XW'/*.img)\" = \"$h\" ]"
+touch "$T/rs.fail"; : > "$T/cmd.log"; nr expand --confirm EXPAND --yes > /dev/null 2>&1
+check "nas-raid expand: unmounted, xraid-sb expand base mirror, then read-write with the mirror copied again from the base" "grep -q \"^xraid-sb expand $XW/sdb.img $XW/sda.img\$\" '$T/cmd.log' && grep -qx 'xraid-rw resync_after_unclean_stop' '$R/var/run/nas-raid.mode' && grep -q '^mdadm --build /dev/md11 --level=1 --raid-devices=2 /dev/mapper/xr-a-s1 /dev/mapper/xr-b-s1\$' '$T/cmd.log'"
+check "nas-raid expand: the new partition mapped (xr-p6), LVM backed up, pvcreate, vgextend, lvextend keeping the 3 free extents, then resize2fs" "grep -q '^dmsetup create xr-p6 --table 0 [0-9]* linear /dev/md11 ' '$T/cmd.log' && grep -q '^lvm vgcfgbackup' '$T/cmd.log' && grep -q '^lvm pvcreate .*/dev/mapper/xr-p6\$' '$T/cmd.log' && grep -q '^lvm vgextend .* c /dev/mapper/xr-p6\$' '$T/cmd.log' && grep -q '^lvm lvextend .* -l +40 c/c\$' '$T/cmd.log' && grep -q '^resize2fs /dev/mapper/c-c\$' '$T/cmd.log'"
+check "nas-raid expand: resize2fs failed: the expansion mark stays" "[ -e '$R/var/lib/nas-raid/xraid-expand' ]"
+nr unmount 2>/dev/null >/dev/null; rm -f "$T/rs.fail"; : > "$T/cmd.log"; nr mount 2>/dev/null >/dev/null
+check "next mount: the expansion resumed, LVM steps already done skipped, resize2fs again, mark removed" "grep -q '^resize2fs /dev/mapper/c-c\$' '$T/cmd.log' && ! grep -q '^lvm pvcreate\|^lvm vgextend\|^lvm lvextend' '$T/cmd.log' && [ ! -e '$R/var/lib/nas-raid/xraid-expand' ]"
+nr unmount 2>/dev/null >/dev/null
+check "stop after the copy: a healthy expanded X-RAID" "[ -z \"\$(reasons xw)\" ] && sbq '$XW/sdb.img' 'be(0x20) == 16777216 - 0x5000'"
+: > "$T/cmd.log"; nr expand --confirm EXPAND --yes > "$T/ex2" 2>&1; rc=$?
+check "nas-raid expand on an X-RAID not mounted read-write: refused" "[ $rc != 0 ] && ! grep -q '^xraid-sb expand' '$T/cmd.log'"
+stub lvm; stub resize2fs; rm -f "$T/lvm.free" "$T/lvm.pv"
+echo XRAID_RW=yes > "$R/etc/nas-raid.conf"
+
 rm -f "$R/var/lib/nas-raid/xraid-resync" "$R/var/lib/nas-raid/xraid-dirty"; rm -rf "$R/sys/block/sda.img" "$R/sys/block/sdb.img"
 mv "$T/nrconf.rp" "$R/etc/nas-raid.conf"
 

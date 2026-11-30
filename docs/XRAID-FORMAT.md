@@ -158,6 +158,12 @@ compares the superblocks of the disks [dec], sure.
 V = N − 20,480, except for a few disk classes where V is fixed so that a
 replacement disk of the same nominal size always fits (750 GB: V =
 1,465,128,688 for N = 1,465,149,168, as on the real disks) [bytes][dec], sure.
+The classes (`idedisk_capacity_2`): for each fixed value F among 0x746A1288
+(1 TB), 0x575416F0 (750 GB), 0x31A00000, 0x22ECB25C, 0x1D1C4800,
+0x12A18800, 0x0DF93800 and 0x0950E800, a disk with F + 4,096 ≤ N ≤
+F + 4,096 + 0xFFFFFF (the highest such F) gets V = F; any other N > 1 GiB
+gets N − 20,480 [dec], sure. (Within 16,384 sectors of a configured size,
+RAIDiator keeps that size: not reproduced.)
 At least 4,096 sectors past V are always hidden.
 
 ### 3.2 Sections and partitions
@@ -253,9 +259,9 @@ when more than one disk is missing [dec].
   not in sync [dec], likely.
 - A disk must be at least `l_size + 2` sectors (visible) to be added [dec].
 - Vertical expansion (`X_RAID_EXPAND`, run from `rc3`'s `expand_xraid`):
-  only when the array is complete; sections are re-created over the new
-  size; new disks may carry `WGan` [dec][script], likely; not studied
-  further (Duo with 2 disks).
+  only when the array is complete; the last section is re-created over the
+  new size, then a new logical partition is added: docs/XRAID-EXPANSION.md
+  [dec][script], sure.
 
 ### 4.6 user_command
 
@@ -309,7 +315,7 @@ tried on disk images so far:
    so that RAIDiator never reads the stale disk (§4.1) and never copies an
    old base over newer mirror data.
 5. Disk replacement (NAS off): `xraid-sb replace` and `rebuilt`
-   (docs/XRAID.md §6.1); expansion: left to RAIDiator.
+   (docs/XRAID.md §6.1); expansion: `xraid-sb expand` (docs/XRAID.md §6.2).
 
 Tests (`package/xraid-compat/tests/test.sh`): the writer's output compared
 byte for byte with the RAIDiator superblock (only the listed fields change,

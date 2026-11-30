@@ -3,7 +3,8 @@
  * volume written under Linux 6.18 stays what RAIDiator expects
  * (docs/XRAID-FORMAT.md §4.2 and §5.1). The only program of xraid-compat that
  * writes to the disks; it only ever writes the four superblock copies (and,
- * on a replacement disk, its sectors 0-1 and the "WGam" mark).
+ * on a replacement disk, its sectors 0-1 and the "WGam" mark; for an
+ * expansion, the partition tables).
  *
  *   xraid-sb [--dry-run] dirty DISK DISK   array in use: clean-stop bit (0x84
  *        bit 0) = 0, every section "not in sync" (inited 0, watermark 0), as
@@ -25,6 +26,11 @@
  *        IDENTIFY data from FILE instead of the disk (tests).
  *   xraid-sb [--dry-run] rebuilt SOURCE NEW  the copy SOURCE -> NEW is over:
  *        NEW online, counters 2/2/0/0, every section in sync, clean stop.
+ *   xraid-sb [--dry-run] expand DISK DISK  both disks larger than the X-RAID
+ *        (replaced one after the other): the last section, the extended
+ *        partition and a new logical LVM partition up to the new visible size,
+ *        the whole mirror to copy again (docs/XRAID-EXPANSION.md). Also writes
+ *        the EBRs (both disks) and the base's MBR.
  *
  * Refuses (exit 1, nothing written) unless every copy on every disk is a valid,
  * untorn, consistent two-disk RAID 1 superblock (and, for dirty/clean, the two
@@ -240,11 +246,18 @@ static int raw(const char *path, unsigned long long lba, const unsigned char *bu
 	return 0;
 }
 
-/* visible size of a disk of n sectors (docs/XRAID-FORMAT.md §3.1) */
+/* visible size of a disk of n sectors, RAIDiator's idedisk_capacity_2
+ * (docs/XRAID-FORMAT.md §3.1): N - 20480, except in a band of 16 M sectors
+ * above each class value F (from F + 4096), where it is F (e.g. 750 GB:
+ * 0x575416F0, 1 TB: 0x746A1288) */
 static unsigned visible(unsigned long long n)
 {
-	if (n >= 0x575426F0ull && n <= 0x585426EFull)	/* 750 GB class */
-		return 0x575416F0u;
+	static const unsigned F[8] = { 0x746A1288, 0x575416F0, 0x31A00000, 0x22ECB25C,
+				       0x1D1C4800, 0x12A18800, 0x0DF93800, 0x0950E800 };
+	int i;
+	for (i = 0; i < 8; i++)
+		if (n >= F[i] + 0x1000ull)
+			return n <= F[i] + 0x1000ull + 0xFFFFFF ? F[i] : (unsigned)(n - 0x5000);
 	return (unsigned)(n - 0x5000);
 }
 
@@ -403,6 +416,121 @@ static int rebuilt(struct disk *D)
 	return rc;
 }
 
+static unsigned le32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24; }
+static void putle32(unsigned char *p, unsigned v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+
+/* a partition entry: type, LBA start, size; CHS = the overflow triple */
+static void pentry(unsigned char *e, const unsigned char *chs, int type, unsigned start, unsigned size)
+{
+	memset(e, 0, 16);
+	memcpy(e + 1, chs, 3), memcpy(e + 5, chs, 3);
+	e[4] = type;
+	putle32(e + 8, start), putle32(e + 12, size);
+}
+
+/* vertical expansion, both disks larger than the X-RAID (RAIDiator's
+ * X_RAID_EXPAND then its sfdisk, docs/XRAID-EXPANSION.md): the last section
+ * up to V' (smaller visible size of the two), the extended partition up to V'
+ * and a new logical partition (type 8e) after p5, in an EBR at the end of p5.
+ * The EBRs are written on both disks, the MBR on the base; then the four
+ * copies: header size V', l_size, section length, each disk's size, the
+ * base's p_table, ctime = now, in use with every section not in sync (the
+ * whole mirror is copied again from the base, which also makes the new area
+ * identical: unlike RAIDiator, a 6.18 replacement does not erase the disk). */
+static int expand(struct disk *D)
+{
+	static unsigned char nsb[SB_LEN], mbr[512], ebr1[512], ebr2[512];
+	unsigned char *s = nsb, *last = NULL, *p3 = NULL, *l;
+	unsigned v, s3, p5s, p5e, p6s, i;
+	int b, k, rc = 0, redo;
+
+	if (D[0].chn == D[1].chn || D[0].c[0][0x1460 + 1] == D[1].c[0][0x1460 + 1])
+		return refuse(D[1].path, "the two disks are not one base and one mirror");
+	if (memcmp(D[0].c[0], D[1].c[0], 0x1460) || memcmp(D[0].c[0] + 0x14E0, D[1].c[0] + 0x14E0, SB_LEN - 0x14E0))
+		return refuse(D[1].path, "the superblocks of the two disks differ");
+	memcpy(nsb, D[0].c[0], SB_LEN);
+	for (k = 0; k < 2; k++)
+		if (disk_state(s, D[k].chn) != 1 || disk_present(s, D[k].chn) != 1)
+			return refuse(D[k].path, "disk not online in the superblock");
+	if (be32(s + 0x88) != 2 || be32(s + 0x8C) != 2 || be32(s + 0x90) || be32(s + 0x94))
+		return refuse(D[0].path, "RAIDiator counters show a degraded array");
+	for (i = 0; i < 7; i++) {
+		unsigned char *e = s + 0x800 + 32 * i;
+		if (!e[6])
+			continue;
+		if (!last || be32(e + 0x10) > be32(last + 0x10))
+			last = e;
+	}
+	if (D[0].n > 0xFFFFFFFFull || D[1].n > 0xFFFFFFFFull)
+		return refuse(D[0].path, "disks of 2 TiB and more are not handled");
+	v = visible(D[0].n) < visible(D[1].n) ? visible(D[0].n) : visible(D[1].n);
+	b = D[1].c[0][0x1460 + 1];		/* index of the base in D */
+
+	/* partitions: p3 extended in the MBR, p5 alone in the first EBR, or
+	 * already followed by the EBR this command writes (a run interrupted) */
+	if (pread(D[b].fd, mbr, 512, 0) != 512 || mbr[510] != 0x55 || mbr[511] != 0xAA)
+		return refuse(D[b].path, "no MBR on the base disk");
+	for (i = 0; i < 4; i++)
+		if (mbr[0x1BE + 16 * i + 4] == 5)
+			p3 = mbr + 0x1BE + 16 * i;
+	if (!p3)
+		return refuse(D[b].path, "no extended partition on the base disk");
+	s3 = le32(p3 + 8);
+	if (pread(D[b].fd, ebr1, 512, (off_t)s3 * 512) != 512 || ebr1[510] != 0x55 || ebr1[511] != 0xAA || ebr1[0x1BE + 4] != 0x8E)
+		return refuse(D[b].path, "the first logical partition is not an LVM one (p5)");
+	p5s = s3 + le32(ebr1 + 0x1BE + 8);
+	p5e = p5s + le32(ebr1 + 0x1BE + 12);
+	p6s = (p5e + 1 + 7) & ~7u;
+	l = ebr1 + 0x1BE + 16;
+	redo = l[4] == 5 && le32(l + 8) == p5e - s3 && le32(p3 + 12) == v - s3;	/* tables already written */
+	if (redo && be32(s + 0x48) == v - 2 && be32(s + 0x20) == v) {
+		printf("xraid-sb: already expanded to %u sectors\n", v);
+		return 0;
+	}
+	if ((unsigned long long)v < (unsigned long long)be32(s + 0x48) + 2 + 0x200000)
+		return refuse(D[0].path, "less than 1 GiB to add: both disks must be larger than the X-RAID");
+	if (last != s + 0x800 + 32 * (be32(s + 0x100) - 1) || be32(last + 0x10) + be32(last + 0x18) > be32(s + 0x20) + 30
+	    || (!redo && (unsigned long long)s3 + le32(p3 + 12) > be32(s + 0x20)) || p5e > s3 + le32(p3 + 12))
+		return refuse(D[0].path, "layout not handled (the last section or the extended partition does not end at the visible size)");
+	if ((l[4] && !redo) || ebr1[0x1BE + 32 + 4] || p6s + 0x4000 > v)
+		return refuse(D[b].path, "the extended partition already holds more than p5");
+
+	/* new tables (CHS: the overflow triple of p3's end, as on the real disks) */
+	memset(ebr2, 0, 512);
+	pentry(ebr2 + 0x1BE, p3 + 5, 0x8E, p6s - p5e, v - p6s);
+	ebr2[510] = 0x55, ebr2[511] = 0xAA;
+	pentry(l, p3 + 5, 5, p5e - s3, v - p5e);
+	putle32(p3 + 12, v - s3);
+	for (k = 0; k < 2 && !rc; k++)
+		rc = raw(D[k].path, p5e, ebr2, 512);
+	for (k = 0; k < 2 && !rc; k++)
+		rc = raw(D[k].path, s3, ebr1, 512);
+	if (rc || (rc = raw(D[b].path, 0, mbr, 512)))
+		return rc;
+
+	/* superblock */
+	put32(s + 0x20, v);
+	put32(last + 0x18, v - be32(s + 0x48) + be32(last + 0x18) - 2);
+	put32(s + 0x48, v - 2);
+	for (k = 0; k < 2; k++)
+		put32(s + 0x200 + 128 * D[k].chn + 0x58, visible(D[k].n));
+	memcpy(s + 0x200 + 128 * D[b].chn + 0x18, mbr + 0x1C0, 64);
+	put32(s + 0x18, (unsigned)time(NULL));
+	put32(s + 0x84, be32(s + 0x84) & ~1u);
+	sections(s, 0, 1 << (D[0].chn - 1) | 1 << (D[1].chn - 1));
+	if (D[0].chn > D[1].chn) {		/* channel order, like RAIDiator */
+		struct disk t = D[0];
+		D[0] = D[1], D[1] = t;
+	}
+	for (k = 0; k < 2 && !rc; k++) {
+		memcpy(s + 0x1460, s + 0x200 + 128 * D[k].chn, 128);
+		rc = store(&D[k], nsb, CUR_FIRST);
+	}
+	if (!rc)
+		printf("xraid-sb: expanded to %u sectors, new partition at %u\n", v, p6s);
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
 	static struct disk D[2];
@@ -426,13 +554,15 @@ int main(int argc, char **argv)
 			return 1;
 		return replace(&D[0], argv[2], atoi(argv[3]), idfile);
 	}
-	if (!(((!strcmp(cmd, "dirty") || !strcmp(cmd, "clean") || !strcmp(cmd, "rebuilt")) && nd == 2) || (!strcmp(cmd, "fail") && nd == 1)))
+	if (!(((!strcmp(cmd, "dirty") || !strcmp(cmd, "clean") || !strcmp(cmd, "rebuilt") || !strcmp(cmd, "expand")) && nd == 2) || (!strcmp(cmd, "fail") && nd == 1)))
 		goto usage;
 	for (i = 0; i < nd; i++)
 		if (load(&D[i], argv[i + 1]) || check(&D[i]))
 			return 1;
 	if (cmd[0] == 'r')
 		return rebuilt(D);
+	if (cmd[0] == 'e')
+		return expand(D);
 
 	if (nd == 1) {		/* fail: the other member failed, recorded on the survivor */
 		unsigned char *s = nsb;
@@ -485,6 +615,7 @@ int main(int argc, char **argv)
 	return rc;
 usage:
 	fprintf(stderr, "usage: xraid-sb [--dry-run] dirty|clean DISK DISK | fail SURVIVING_DISK\n"
-		"       xraid-sb [--dry-run] [--identify FILE] replace SURVIVOR NEW 1|2 | rebuilt SOURCE NEW\n");
+		"       xraid-sb [--dry-run] [--identify FILE] replace SURVIVOR NEW 1|2 | rebuilt SOURCE NEW\n"
+		"       xraid-sb [--dry-run] expand DISK DISK\n");
 	return 2;
 }

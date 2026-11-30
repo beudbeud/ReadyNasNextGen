@@ -30,6 +30,10 @@
 #                                          NEW takes its place and is rebuilt from
 #                                          the other one, /c read-write meanwhile
 #                                          (--confirm REPLACE --yes; XRAID_RW=yes)
+#   nas-raid expand                        both X-RAID disks replaced by larger ones:
+#                                          the X-RAID, a new partition, LVM and /c
+#                                          grown to the new size, the mirror copied
+#                                          again (--confirm EXPAND --yes; XRAID_RW=yes)
 #   nas-raid migrate|create|add|grow       refused: md support is disabled for now
 # Options: --dry-run (prints the commands without doing anything),
 #          --confirm PHRASE and --yes (double confirmation of repair, quick-accept).
@@ -78,6 +82,7 @@ fi
 
 LVM_XR="devices { filter = [ \"a|^/dev/mapper/xr-p|\", \"r|.*|\" ] use_devicesfile = 0 } global { metadata_read_only = 1 }"
 LVM_XR_RO="$LVM_XR activation { read_only_volume_list = [ \"$XRAID_VG\" ] }"
+LVM_XR_W="devices { filter = [ \"a|^/dev/mapper/xr-p|\", \"r|.*|\" ] use_devicesfile = 0 }"	# expansion only
 
 DRY_RUN=; JSON=; CONFIRM=; YES=; REFRESH=
 CMD=${1:-help}; [ $# -gt 0 ] && shift
@@ -947,6 +952,69 @@ replace() {
 	services start
 }
 
+# Vertical expansion (docs/XRAID-EXPANSION.md, docs/XRAID.md §6.2): both
+# disks larger than the X-RAID. xraid-sb expand grows the last section and the
+# extended partition and adds a logical LVM partition; the volume is then
+# mounted read-write with the whole mirror copied again from the base; then
+# the new partition goes into VG c, LV c grows keeping the free extents (the
+# snapshot reserve) and /c is grown online. EXPAND_MARK holds that reserve
+# until the end: a stop at any step is resumed by the next mount.
+EXPAND_MARK=$STATE/xraid-expand
+expand() {
+	[ "$XRAID_RW" = yes ] || die "expand: writing on the X-RAID must be allowed (XRAID_RW=yes)"
+	[ "$XRAID_RESYNC" = yes ] || die "expand: the mirror is copied again from the base afterwards: XRAID_RESYNC=yes is needed"
+	SMP=0; analyse
+	if [ -e "$EXPAND_MARK" ]; then	# the X-RAID already grown: the volume steps left
+		expand_volume; return
+	fi
+	case $(cat "$RUN/nas-raid.mode" 2>/dev/null) in
+	"xraid-rw ") ;; *) die "expand: a healthy X-RAID mounted read-write is needed ($(cat "$RUN/nas-raid.mode" 2>/dev/null))" ;;
+	esac
+	lvs=$(lvm lvs --config "$LVM_XR" --noheadings -o lv_name "$XRAID_VG" 2>/dev/null | tr -d ' ')
+	[ "$lvs" = "$XRAID_LV" ] || die "expand: VG $XRAID_VG must hold LV $XRAID_LV only (snapshot? delete it first)"
+	reserve=$(lvm vgs --config "$LVM_XR" --noheadings -o vg_free_count "$XRAID_VG" 2>/dev/null | tr -d ' ')
+	case $reserve in ''|*[!0-9]*) die "expand: free extents of VG $XRAID_VG unknown" ;; esac
+	x xraid-sb --dry-run expand "$XR_BASE" "$XR_MIRROR" > /dev/null || die "expand: refused by xraid-sb (storage log)"
+	confirm EXPAND "The X-RAID, its partition table, LVM and the file system of /c are grown to the size of the disks; then the whole mirror is copied again from the base (several hours; /c stays usable). Not checked under RAIDiator yet."
+	current_mode
+	services stop
+	if mounted "$DATA" && ! x umount "$DATA"; then services start; die "$DATA is busy (open files): nothing done"; fi
+	do_unmount
+	log "X-RAID: expansion of $XR_BASE and $XR_MIRROR (free extents kept: $reserve)"
+	if ! x xraid-sb expand "$XR_BASE" "$XR_MIRROR"; then
+		log "X-RAID: expansion refused or failed (xraid-sb)"
+		do_mount; services start
+		die "expand: xraid-sb expand failed (storage log)"
+	fi
+	write "$EXPAND_MARK" "$reserve"
+	do_mount
+	expand_volume
+	services start
+}
+# the LVM and file system steps, on /c mounted read-write; each one skipped
+# once done
+expand_volume() {
+	[ -e "$EXPAND_MARK" ] || return 0
+	read -r reserve < "$EXPAND_MARK"
+	read -r m _ < "$RUN/nas-raid.mode"
+	[ "$m" = xraid-rw ] || { log "X-RAID expansion: waiting for a read-write mount"; return 0; }
+	eval "set -- \$XR_P$((XR_NR_PARTS - 1))"	# the new partition: the last one
+	[ "$4" = 8e ] && [ "$5" -ge 0 ] || { log "X-RAID expansion: no new LVM partition found"; return 1; }
+	pv=/dev/mapper/xr-p$1
+	if ! lvm pvs --config "$LVM_XR_W" --noheadings -o vg_name "$pv" 2>/dev/null | grep -qw "$XRAID_VG"; then
+		x lvm vgcfgbackup --config "$LVM_XR_W" -f "$STATE/lvm-$XRAID_VG-before-expand" "$XRAID_VG" &&
+		x lvm pvcreate --config "$LVM_XR_W" -ff -y "$pv" &&
+		x lvm vgextend --config "$LVM_XR_W" "$XRAID_VG" "$pv" || { log "X-RAID expansion: LVM failed (pvcreate/vgextend)"; return 1; }
+	fi
+	free=$(lvm vgs --config "$LVM_XR_W" --noheadings -o vg_free_count "$XRAID_VG" | tr -d ' ')
+	if [ "${free:-0}" -gt "$reserve" ] 2>/dev/null; then
+		x lvm lvextend --config "$LVM_XR_W" -l "+$((free - reserve))" "$XRAID_VG/$XRAID_LV" || { log "X-RAID expansion: lvextend failed"; return 1; }
+	fi
+	x resize2fs "/dev/mapper/$XRAID_VG-$XRAID_LV" || { log "X-RAID expansion: resize2fs failed"; return 1; }
+	[ -n "$DRY_RUN" ] || rm -f "$EXPAND_MARK"
+	log "X-RAID: expansion done ($(df -h "$DATA" 2>/dev/null | awk 'NR == 2 { print $2 }'))"
+}
+
 # md support is disabled for now (docs/XRAID-MIGRATION.md)
 md_disabled() {
 	die "md support is disabled for now: X-RAID only. ($CMD refused: the former migrate/create erased the end of the disks, \"WGam\" mark included, after which RAIDiator's linuxrc reinstalls the NAS; see docs/XRAID-MIGRATION.md)"
@@ -1002,7 +1070,7 @@ lock() {
 
 case "$CMD" in
 status) legacy_state; status ;;
-mount) lock; legacy_state; do_mount ;;
+mount) lock; legacy_state; do_mount; expand_volume ;;
 unmount) lock; legacy_state; do_unmount ;;
 remount) lock; legacy_state; do_remount ;;
 verify) lock; legacy_state; verify ;;
@@ -1011,6 +1079,7 @@ quick-accept) lock; legacy_state; quick_accept ;;
 decide) legacy_state; analyse; decide; echo "$MODE${WHY:+ $WHY}" ;;
 repair) lock; legacy_state; repair ;;
 replace) lock; legacy_state; replace ;;
+expand) lock; legacy_state; expand ;;
 watch) watch ;;
 migrate|create|add|grow) md_disabled ;;
 *) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;

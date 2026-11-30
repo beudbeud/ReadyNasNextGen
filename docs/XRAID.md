@@ -200,8 +200,8 @@ Only one `nas-raid` action at a time (lock).
   failed during a resync left read-only with nothing recorded.
 - The superblock writes have only been tried on disk images (§9 lists the
   experiments that validate them on the NAS).
-- A disk is replaced with the NAS off (§6); vertical expansion is left to
-  RAIDiator.
+- A disk is replaced with the NAS off (§6.1); once both disks are larger,
+  the volume is expanded under 6.18 (§6.2).
 - Do not reassemble the md by hand with `--assume-clean`.
 - The ext3 with 16 KiB blocks is mounted by the kernel's ext4 driver: this
   needs pages at least as large as the blocks, hence the 16 KiB pages of the
@@ -369,19 +369,52 @@ follows its decompiled code. A disk that RAIDiator itself left being rebuilt
 (state 8) is rebuilt the same way at the next start under 6.18, whatever
 `XRAID_RESYNC`.
 
-### 6.2 Expansion, Flex-RAID disks
+### 6.2 Expanding the X-RAID (both disks larger)
 
-**Expanding the volume** and **replacing a Flex-RAID disk** are left to
-RAIDiator, which keeps its superblocks consistent:
+RAIDiator's vertical expansion, studied in docs/XRAID-EXPANSION.md, redone
+under 6.18 in one go:
+
+1. Replace the disks one after the other by larger ones (§6.1), each rebuilt
+   to the end.
+2. With `/c` healthy and read-write (`XRAID_RW=yes`, `XRAID_RESYNC=yes`, no
+   snapshot in VG `c`), `xraid-info` gives the size it would get (`XR_GROW`,
+   0 otherwise) and the Storage card offers "Expand the X-RAID to … GB…" (a
+   tick box and the word `EXPAND`); over SSH:
+   `nas-raid expand --confirm EXPAND --yes`.
+3. `xraid-sb expand` grows what RAIDiator's `X_RAID_EXPAND` and its `sfdisk`
+   grow: header size and `l_size` to V' (the smaller visible size of the two
+   disks, RAIDiator's size classes), the last section to V' + 30 as RAIDiator
+   writes it, each disk's size; the extended partition up to V' and a new
+   logical partition (type 8e, layout "A": an EBR at the end of p5, the new
+   partition aligned on 8 sectors), the EBRs on both disks, the MBR and its
+   `p_table` copy on the base.
+4. Unlike RAIDiator (which erases a larger disk when it is added, then marks
+   the new area in sync), the superblock is left "in use" with every section
+   to copy: `/c` is mounted read-write at once and md copies the whole mirror
+   again from the base (`resync_after_unclean_stop`), which also makes the
+   new area identical on both disks.
+5. Then LVM: a backup of VG `c` in `/var/lib/nas-raid`, `pvcreate` and
+   `vgextend` with the new partition, `lvextend` of LV `c` keeping the free
+   extents as they were (RAIDiator's snapshot reserve), and an online
+   `resize2fs`. A stop at any step: the next mount goes on (mark
+   `xraid-expand`).
+
+Not checked under RAIDiator, nor on real larger disks: on the bench only
+(tools/raidiator-bench, phase F).
+
+### 6.3 Flex-RAID disks
+
+**Replacing a Flex-RAID disk** is left to RAIDiator, which keeps its
+superblocks consistent:
 
 1. On 6.18, `touch /.relay_skip_once` (board/readynas-duo-v1/relay), then
    reboot: RAIDiator starts once.
 2. In RAIDiator (Frontview), replace the disk (hot swap) and wait for the end
    of the rebuild (`RAID_REBUILD::sync=0` in `/proc/xraid/configuration`, all
-   disks `online`). Expansion likewise, one disk at a time.
+   disks `online`).
 3. Reboot: the relay starts 6.18 again, which finds a clean, complete X-RAID.
 
-### 6.3 md: disabled for now
+### 6.4 md: disabled for now
 
 `nas-raid migrate`, `create`, `add` and `grow` are refused ("md support is
 disabled for now: X-RAID only"), and so are the matching DIET actions. The

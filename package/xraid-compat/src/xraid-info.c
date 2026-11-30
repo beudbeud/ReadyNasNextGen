@@ -178,6 +178,22 @@ static void key_json(const char *k)	/* JSON keys in lower case */
 		putchar(*k >= 'A' && *k <= 'Z' ? *k + 32 : *k);
 	printf("\":");
 }
+/* RAIDiator's visible size of a disk (as xraid-sb, docs/XRAID-FORMAT.md §3.1) */
+static u64 visible(u64 n)
+{
+	static const unsigned F[8] = { 0x746A1288, 0x575416F0, 0x31A00000, 0x22ECB25C,
+				       0x1D1C4800, 0x12A18800, 0x0DF93800, 0x0950E800 };
+	int i;
+	for (i = 0; i < 8; i++)
+		if (n >= F[i] + 0x1000ull)
+			return n <= F[i] + 0x1000ull + 0xFFFFFF ? F[i] : n - 0x5000;
+	return n - 0x5000;
+}
+static int t_online(const unsigned char *sb, int chn)
+{
+	return be32(sb + 0x200 + 128 * chn + 0x10) == 1 && be32(sb + 0x200 + 128 * chn + 0x14) == 1;
+}
+
 static void key_s(const char *k, const char *v)
 {
 	if (json)
@@ -516,6 +532,18 @@ static int analyse(int argc, char **argv, int k)
 			if (sm == 8 && sb_ == 1) t = mirror;
 		}
 		key_s("REBUILD", t >= 0 ? D[t].path : "");
+	}
+	/* both disks larger than the X-RAID (replaced one after the other):
+	 * the visible size an expansion would give (xraid-sb expand), else 0 */
+	{
+		u64 g = 0;
+		if (base >= 0 && mirror >= 0 && t_online(sb, D[base].channel) && t_online(sb, D[mirror].channel)
+		    && D[base].n <= 0xFFFFFFFFull && D[mirror].n <= 0xFFFFFFFFull) {
+			g = visible(D[base].n) < visible(D[mirror].n) ? visible(D[base].n) : visible(D[mirror].n);
+			if (g < (u64)be32(sb + 0x48) + 2 + 0x200000)
+				g = 0;
+		}
+		key_n("GROW", g);
 	}
 	key_n("SAMPLES", (u64)(diff == -2 ? 0 : k));
 	if (diff >= 0)

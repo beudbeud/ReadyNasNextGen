@@ -5,7 +5,7 @@
 #   POST ?a=smart_test|spindown|ksmbd|nfsd|ntp|reboot|poweroff|config|share_add|share_del|share_set
 #        |user_set|user_del|nfs_add|nfs_del|sys_set|notify_test
 #        |svc_set|dlna_set|dlna_scan|rsync_pw|rsync_c
-#        |raid_verify|raid_quick|raid_quick_accept|raid_replace|xraid_rw|flexraid_rw
+#        |raid_verify|raid_quick|raid_quick_accept|raid_replace|raid_expand|xraid_rw|flexraid_rw
 #        |update_upload (body: the package) |update_url|update_switch|update_cancel
 #        |ssh_set|smb_enc|smb_sign|metrics_set|token_add|token_del
 #        (X-Diet: 1 header required)
@@ -1688,6 +1688,23 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
         note "Storage: /dev/$d replaces the missing X-RAID disk ($m $r)"
         if [ "$r" = rebuild_in_progress ]; then ok "$(tx "/dev/$d is being rebuilt (several hours; /c stays usable)" "/dev/$d est en reconstruction (plusieurs heures ; /c reste utilisable)" "/dev/$d wird neu aufgebaut (mehrere Stunden; /c bleibt nutzbar)")"
         else fail "409 Conflict" "$(tx "Replacement not started" "Remplacement non lancé" "Ersatz nicht gestartet") ($m${r:+ : $r})"; fi
+      else
+        fail "409 Conflict" "$(tx "Refused" "Refusé" "Abgelehnt") : $(printf '%s' "$OUTR" | grep 'ERROR' | tail -n 1 | cut -c1-200)"
+      fi ;;
+    raid_expand)	# both X-RAID disks larger than the X-RAID: nas-raid expand; typed word EXPAND AND ticked box
+      confirm=""; yes=""
+      for kv in $(echo "$BODY" | tr '&' ' '); do case "${kv%%=*}" in confirm) confirm=$(urldec "${kv#*=}");; yes) yes=${kv#*=};; esac; done
+      [ "$confirm" = EXPAND ] || fail "400 Bad Request" "$(tx "confirmation word missing or wrong (EXPAND)" "mot de confirmation manquant ou faux (EXPAND)" "Bestätigungswort fehlt oder falsch (EXPAND)")"
+      [ "$yes" = 1 ] || fail "400 Bad Request" "$(tx "second confirmation missing" "seconde confirmation manquante" "zweite Bestätigung fehlt")"
+      command -v nas-raid >/dev/null 2>&1 || fail "404 Not Found" "nas-raid ?"
+      for s in $XRSVC; do "$INITD/$s" stop </dev/null >/dev/null 2>&1; done	# as for xraid_rw: nothing keeps /c busy
+      if OUTR=$(nas-raid expand --confirm EXPAND --yes 2>&1); then rc=0; else rc=1; fi
+      for s in S70ksmbd S60nfs S60minidlnad S61rsyncd S51webdav; do "$INITD/$s" start </dev/null >/dev/null 2>&1; done
+      if [ $rc = 0 ]; then
+        m=; r=; read -r m r 2>/dev/null < "$RUN/nas-raid.mode"
+        note "Storage: X-RAID expanded ($m $r)"
+        if [ -e "$R/var/lib/nas-raid/xraid-expand" ]; then fail "409 Conflict" "$(tx "Expansion not finished: it goes on at the next start (storage log)" "Agrandissement inachevé : il reprend au prochain démarrage (journal stockage)" "Vergrößerung nicht fertig: sie geht beim nächsten Start weiter (Speicher-Protokoll)")"
+        else ok "$(tx "X-RAID expanded; the mirror is copied again (several hours; /c stays usable)" "X-RAID agrandi ; le miroir est recopié (plusieurs heures ; /c reste utilisable)" "X-RAID vergrößert; der Spiegel wird neu kopiert (mehrere Stunden; /c bleibt nutzbar)")"; fi
       else
         fail "409 Conflict" "$(tx "Refused" "Refusé" "Abgelehnt") : $(printf '%s' "$OUTR" | grep 'ERROR' | tail -n 1 | cut -c1-200)"
       fi ;;

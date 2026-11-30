@@ -708,6 +708,15 @@ for b in 'disk=sda&confirm=REPLACE' 'disk=sda&yes=1' 'disk=sda&confirm=replace&y
 done
 api POST a=raid_replace 'disk=sda&confirm=REPLACE&yes=1'
 check "raid_replace: handed to nas-raid replace, its refusal passed on (409)" '[ "$ST" = 409 ] && case "$OUT" in *"not a SATA disk of the NAS"*) true;; *) false;; esac'
+for b in 'confirm=EXPAN&yes=1' 'confirm=EXPAND' 'yes=1'; do
+	api POST a=raid_expand "$b"
+	check "raid_expand refused ($b): 400" '[ "$ST" = 400 ]'
+done
+api POST a=raid_expand 'confirm=EXPAND&yes=1'
+check "raid_expand: handed to nas-raid expand, its refusal passed on (409)" '[ "$ST" = 409 ]'
+ep_ok=1; for k in 'Expand the X-RAID' 'I have a backup of my data.' 'Expand' 'Expand the X-RAID to {0}…' 'Volume: {0} now, {1} after the expansion.' 'Expanding the X-RAID…'; do
+	grep -qF "  \"$k\": [\"" "$SRC"/www/index.html || { ep_ok=; echo "  untranslated: $k"; }; done
+check "index.html: expansion strings translated (fr, de)" '[ -n "$ep_ok" ]'
 rp_ok=1; for k in 'Rebuild the X-RAID on this disk' 'Rebuild the X-RAID on {0}…' 'Rebuild' 'This disk can be erased.' 'Disk {0}: {1}, {2}. Copied from {3}.' 'To rebuild the X-RAID on {0}, allow writing on the X-RAID first.' 'a replacement disk is being rebuilt from the other one (as RAIDiator does)' 'Rebuilding the X-RAID…'; do
 	grep -qF "  \"$k\": [\"" "$SRC"/www/index.html || { rp_ok=; echo "  untranslated: $k"; }; done
 check "index.html: disk replacement strings translated (fr, de)" '[ -n "$rp_ok" ]'

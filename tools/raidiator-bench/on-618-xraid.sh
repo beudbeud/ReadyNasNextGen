@@ -24,6 +24,10 @@
 #      disk), nas-raid replace: rebuilt from the base while in use, stopped
 #      mid-way and resumed, then a healthy X-RAID, the legs identical
 #   E. the base replaced likewise: rebuilt from the mirror, its MBR back
+#   F. both disks replaced by disks twice as big (filled with 0xFF), then
+#      nas-raid expand: the X-RAID, a new partition, LVM and /c grown, the
+#      mirror copied again; legs identical up to the new size, e2fsck clean.
+#      ONLY_F=1: A then F only.
 set -u
 B=$1; KEY=$2; W=$3; BL=$4
 LOG=$W/xraid.log
@@ -103,13 +107,24 @@ export NAS_RAID_DISKS="/dev/mapper/rbx-base /dev/mapper/rbx-mirror"
 NR="sh $B/nas-raid"
 echo XRAID_RW=yes > "$W/nas-raid.conf"
 sbsum() { $B/xraid-info /dev/mapper/rbx-base /dev/mapper/rbx-mirror | sed -n "s/^XR_REASONS='\(.*\)'/\1/p"; }
-legs() { for d in rbx-base rbx-mirror; do sync; echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/mapper/$d bs=16384 skip=1 count=$((V / 32 - 1)) 2>/dev/null | sha256sum | cut -d' ' -f1; done | uniq | wc -l; }
+legs() { for d in rbx-base rbx-mirror; do sync; echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/mapper/$d bs=16384 skip=1 count=$((${1:-$V} / 32 - 1)) 2>/dev/null | sha256sum | cut -d' ' -f1; done | uniq | wc -l; }
 $NR mount >> "$LOG" 2>&1
 read -r mode why < "$W/run/nas-raid.mode"
 check "test X-RAID mounted read-write (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ -z '$why' ] && grep -q 'mdadm --build /dev/md11 --level=1 --raid-devices=2 --assume-clean' '$W/state/log'"
 dd if=/dev/urandom of=/c/before-crash.bin bs=1048576 count=8 2>/dev/null; sync
 sha256sum < /c/before-crash.bin | cut -d' ' -f1 > "$W/before-crash.sha256"
 
+# replacements (D-F): a fake IDENTIFY for the new disk, the SATA channel of the fake disks
+mkdir -p "$W/bin"; ln -sf "$B/xraid-info" "$W/bin/xraid-info"
+# IDENTIFY of the fake new disk (a dm device has none): a model, LBA48
+dd if=/dev/zero of="$W/id.bin" bs=512 count=1 2>/dev/null
+printf 'BENCH DISK' | dd of="$W/id.bin" bs=1 seek=54 conv=notrunc 2>/dev/null
+printf '\004' | dd of="$W/id.bin" bs=1 seek=166 conv=notrunc 2>/dev/null
+printf '#!/bin/sh\n[ "$1" = replace ] && exec %s/xraid-sb --identify %s/id.bin "$@"\nexec %s/xraid-sb "$@"\n' "$B" "$W" "$B" > "$W/bin/xraid-sb"; chmod 755 "$W/bin/xraid-sb"
+export NAS_RAID_BIN=$W/bin NAS_RAID_CHANNELS="/dev/mapper/rbx-mirror:1 /dev/mapper/rbx-base:2"
+blank() { dd if=/dev/zero of="$1" bs=1048576 count=$((N / 2048)) 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches; }
+
+if [ -z "${ONLY_F:-}" ]; then	# ONLY_F=1: A then F
 # B. a crash, the mirror altered (64 KiB at 1 GiB in section 1), then the resync
 crash
 dd if=/dev/urandom of=/dev/mapper/rbx-mirror bs=65536 seek=16384 count=1 conv=notrunc 2>/dev/null; sync
@@ -150,14 +165,6 @@ $NR unmount >> "$LOG" 2>&1
 # D. the mirror replaced by a blank disk (NAS off), rebuilt under 6.18
 # (C left the mirror incomplete; it is now failed for good, the base is the source)
 rm -f "$W/state/xraid-resync"
-mkdir -p "$W/bin"; ln -sf "$B/xraid-info" "$W/bin/xraid-info"
-# IDENTIFY of the fake new disk (a dm device has none): a model, LBA48
-dd if=/dev/zero of="$W/id.bin" bs=512 count=1 2>/dev/null
-printf 'BENCH DISK' | dd of="$W/id.bin" bs=1 seek=54 conv=notrunc 2>/dev/null
-printf '\004' | dd of="$W/id.bin" bs=1 seek=166 conv=notrunc 2>/dev/null
-printf '#!/bin/sh\n[ "$1" = replace ] && exec %s/xraid-sb --identify %s/id.bin "$@"\nexec %s/xraid-sb "$@"\n' "$B" "$W" "$B" > "$W/bin/xraid-sb"; chmod 755 "$W/bin/xraid-sb"
-export NAS_RAID_BIN=$W/bin NAS_RAID_CHANNELS="/dev/mapper/rbx-mirror:1 /dev/mapper/rbx-base:2"
-blank() { dd if=/dev/zero of="$1" bs=1048576 count=$((N / 2048)) 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches; }
 $B/xraid-sb fail /dev/mapper/rbx-base >> "$LOG" 2>&1
 blank /dev/mapper/rbx-mirror
 $NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
@@ -200,6 +207,43 @@ check "stop after the rebuild: a healthy X-RAID (reasons: ${r:-none})" test -z "
 check "the two legs identical (sections)" test "$(legs)" = 1
 $NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
 check "then an ordinary read-write mount, the files there (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ -z '$why' ] && grep -q '^written during the rebuild' /c/during.txt && grep -q '^volume c of the test' /c/hello.txt"
+$NR unmount >> "$LOG" 2>&1
+fi
+
+# F. vertical expansion: both disks replaced, one after the other, by disks
+# twice as big filled with 0xFF (not zeros: the copy after the expansion must
+# make the new area identical), then nas-raid expand
+[ -n "${ONLY_F:-}" ] && $NR unmount >> "$LOG" 2>&1
+N2=$((2 * N)); V2=$((N2 - 20480)); BIG0=25165824	# 12 GiB on the key, then right after
+ff() { tr '\0' '\377' < /dev/zero | dd of="$1" bs=1048576 count=$((N2 / 2048)) iflag=fullblock 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches; }
+swap() { dmsetup remove "$1" && printf '0 %s linear %s %s\n' $N2 "$KEY" "$2" | dmsetup create "$1" && ff "/dev/mapper/$1"; }
+mdwait() { n=0; while grep -q 'resync\|recovery' /proc/mdstat && [ $n -lt 3600 ]; do sleep 2; n=$((n + 2)); done; }
+$B/xraid-sb fail /dev/mapper/rbx-base >> "$LOG" 2>&1; swap rbx-mirror $BIG0
+$NR mount >> "$LOG" 2>&1; $NR replace /dev/mapper/rbx-mirror --confirm REPLACE --yes >> "$LOG" 2>&1; mdwait; $NR unmount >> "$LOG" 2>&1
+$B/xraid-sb fail /dev/mapper/rbx-mirror >> "$LOG" 2>&1; swap rbx-base $((BIG0 + N2))
+$NR mount >> "$LOG" 2>&1; $NR replace /dev/mapper/rbx-base --confirm REPLACE --yes >> "$LOG" 2>&1; mdwait; $NR unmount >> "$LOG" 2>&1
+r=$(sbsum)
+check "both disks replaced by disks twice as big: a healthy X-RAID of the old size (reasons: ${r:-none})" sh -c "[ -z '$r' ] && $B/xraid-info /dev/mapper/rbx-base /dev/mapper/rbx-mirror | grep -qx \"XR_V=$V\""
+$NR mount >> "$LOG" 2>&1
+k0=$(df -k /c | awk 'NR == 2 { print $2 }')
+echo "written before the expansion" > /c/before-exp.txt; sync
+$NR expand --confirm EXPAND --yes >> "$LOG" 2>&1
+read -r mode why < "$W/run/nas-raid.mode"; k1=$(df -k /c | awk 'NR == 2 { print $2 }')
+check "expand: read-write at once, the mirror copied again from the base, /c grown ($k0 -> $k1 KiB), mark removed (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ '$why' = resync_after_unclean_stop ] && [ $k1 -gt $((k0 * 3 / 2)) ] && [ ! -e '$W/state/xraid-expand' ] && grep -q 'X-RAID: expansion done' '$W/state/log'"
+check "expand: the new LVM partition in VG c (2 PVs)" sh -c "lvm pvs --config 'devices { filter = [ \"a|^/dev/mapper/xr-p|\", \"r|.*|\" ] use_devicesfile = 0 }' --noheadings -o vg_name 2>/dev/null | grep -c c | grep -qx 2"
+dd if=/dev/urandom of=/c/after-exp.bin bs=1048576 count=64 2>/dev/null; sync
+sha256sum < /c/after-exp.bin | cut -d' ' -f1 > "$W/after-exp.sha256"
+mdwait
+$NR unmount >> "$LOG" 2>&1
+r=$(sbsum)
+check "stop after the copy: a healthy X-RAID of the new size (reasons: ${r:-none})" sh -c "[ -z '$r' ] && $B/xraid-info /dev/mapper/rbx-base /dev/mapper/rbx-mirror | grep -qx \"XR_V=$V2\""
+check "the two legs identical up to the new size (the 0xFF area included)" test "$(legs $V2)" = 1
+echo XRAID_RW=no > "$W/nas-raid.conf"; $NR mount >> "$LOG" 2>&1
+umount /c 2>> "$LOG"
+check "e2fsck -fn of the grown file system (read-only mapping of the base): clean" e2fsck -fn /dev/mapper/c-c
+$NR unmount >> "$LOG" 2>&1; echo XRAID_RW=yes > "$W/nas-raid.conf"
+$NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
+check "then an ordinary read-write mount, the files there (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ -z '$why' ] && grep -q '^written before the expansion' /c/before-exp.txt && [ \"\$(sha256sum < /c/after-exp.bin | cut -d' ' -f1)\" = \"\$(cat '$W/after-exp.sha256')\" ] && grep -q '^volume c of the test' /c/hello.txt"
 $NR unmount >> "$LOG" 2>&1
 restore; trap - EXIT
 check "the NAS's own /c back" grep -q ' /c ' /proc/mounts

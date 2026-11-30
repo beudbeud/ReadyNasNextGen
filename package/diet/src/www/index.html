@@ -408,6 +408,14 @@ dialog h3{margin:0 0 8px;font-size:16px}
 <p class="small"><span id="xrpl"></span><br><input class="inp" id="xrpi" aria-labelledby="xrpl" autocomplete="off" spellcheck="false" style="width:100%"></p>
 <div class="btns"><span class="sp"></span><button class="b" value="cancel">Cancel</button><button class="b danger" type="button" id="xrpgo" disabled>Rebuild</button></div>
 </form></dialog>
+<dialog id="xepd"><form method="dialog">
+<h3>Expand the X-RAID</h3>
+<p class="small" style="color:var(--bad)">Both disks are larger than the X-RAID: the X-RAID, its partition table, LVM and the file system of /c are grown to the size of the smaller disk, as RAIDiator does after both disks were replaced. Then the whole mirror is copied again from the base disk while /c stays usable (several hours on big disks). This cannot be undone. What is written on the disks follows RAIDiator’s own code, but has not been checked under RAIDiator yet: keep a backup of your data.</p>
+<p class="small" id="xepw"></p>
+<p><label><input type="checkbox" id="xepc"> I have a backup of my data.</label></p>
+<p class="small"><span id="xepl"></span><br><input class="inp" id="xepi" aria-labelledby="xepl" autocomplete="off" spellcheck="false" style="width:100%"></p>
+<div class="btns"><span class="sp"></span><button class="b" value="cancel">Cancel</button><button class="b danger" type="button" id="xepgo" disabled>Expand</button></div>
+</form></dialog>
 <div class="overlay" id="ov"><div id="ovt"></div></div>
 
 <script>
@@ -724,6 +732,13 @@ const I18N = {
   "Disk {0}: {1}, {2}. Copied from {3}.": ["Disque {0} : {1}, {2}. Recopié depuis {3}.", "Platte {0}: {1}, {2}. Kopiert von {3}."],
   "To rebuild the X-RAID on {0}, allow writing on the X-RAID first.": ["Pour reconstruire l’X-RAID sur {0}, autorisez d’abord l’écriture sur l’X-RAID.", "Um das X-RAID auf {0} neu aufzubauen, zuerst das Schreiben auf dem X-RAID erlauben."],
   "a replacement disk is being rebuilt from the other one (as RAIDiator does)": ["un disque de remplacement est reconstruit depuis l’autre (comme le fait RAIDiator)", "eine Ersatzplatte wird aus der anderen neu aufgebaut (wie bei RAIDiator)"],
+  "Expand the X-RAID": ["Agrandir l’X-RAID", "X-RAID vergrößern"],
+  "Both disks are larger than the X-RAID: the X-RAID, its partition table, LVM and the file system of /c are grown to the size of the smaller disk, as RAIDiator does after both disks were replaced. Then the whole mirror is copied again from the base disk while /c stays usable (several hours on big disks). This cannot be undone. What is written on the disks follows RAIDiator’s own code, but has not been checked under RAIDiator yet: keep a backup of your data.": ["Les deux disques sont plus grands que l’X-RAID : l’X-RAID, sa table de partitions, LVM et le système de fichiers de /c sont agrandis à la taille du plus petit disque, comme le fait RAIDiator une fois les deux disques remplacés. Ensuite tout le miroir est recopié depuis le disque de base pendant que /c reste utilisable (plusieurs heures sur de gros disques). C’est irréversible. Ce qui est écrit sur les disques suit le code de RAIDiator, mais n’a pas encore été vérifié sous RAIDiator : gardez une sauvegarde de vos données.", "Beide Platten sind größer als das X-RAID: X-RAID, Partitionstabelle, LVM und das Dateisystem von /c werden auf die Größe der kleineren Platte vergrößert, wie RAIDiator es nach dem Tausch beider Platten tut. Danach wird der ganze Spiegel von der Basisplatte neu kopiert, während /c nutzbar bleibt (mehrere Stunden bei großen Platten). Das lässt sich nicht rückgängig machen. Was auf die Platten geschrieben wird, folgt dem Code von RAIDiator, wurde unter RAIDiator aber noch nicht geprüft: behalten Sie eine Sicherung Ihrer Daten."],
+  "I have a backup of my data.": ["J’ai une sauvegarde de mes données.", "Ich habe eine Sicherung meiner Daten."],
+  "Expand": ["Agrandir", "Vergrößern"],
+  "Expand the X-RAID to {0}…": ["Agrandir l’X-RAID à {0}…", "X-RAID auf {0} vergrößern …"],
+  "Volume: {0} now, {1} after the expansion.": ["Volume : {0} maintenant, {1} après l’agrandissement.", "Volume: jetzt {0}, nach der Vergrößerung {1}."],
+  "Expanding the X-RAID…": ["Agrandissement de l’X-RAID…", "X-RAID wird vergrößert …"],
   "Rebuilding the X-RAID…": ["Reconstruction de l’X-RAID…", "X-RAID wird neu aufgebaut …"],
   "Accept": ["Accepter", "Akzeptieren"],
   "I accept this residual risk.": ["J’accepte ce risque résiduel.", "Ich akzeptiere dieses Restrisiko."],
@@ -1182,6 +1197,9 @@ async function loadStk(d){
     if(stk.xraid_rw==='yes') z += `<div class="btns" style="margin-top:8px"><button class="b danger" data-x="replace" data-d="${esc(dn)}" data-s="${esc(lone)}">${esc(t('Rebuild the X-RAID on {0}…', cand.path))}</button></div>`;
     else z += `<div style="margin-top:6px">${esc(t('To rebuild the X-RAID on {0}, allow writing on the X-RAID first.', cand.path))}</div>`;
   }
+  // both disks larger than the X-RAID (xraid-info "grow", sectors): nas-raid expand
+  if(!fr && stk.mode==='xraid-rw' && !stk.reasons && x.grow > 0 && !busy)
+    z += `<div class="btns" style="margin-top:8px"><button class="b danger" data-x="expand" data-g="${x.grow}" data-v="${x.v || 0}">${esc(t('Expand the X-RAID to {0}…', Math.round(x.grow * 512 / 1e9) + ' ' + t('GB')))}</button></div>`;
   if(v.state==='differences' || q.state==='differences'){
     h += `<div style="color:var(--bad);margin-top:6px">${t('The disks differ: see the sensitive zone below.')}</div>`;
     z += `<div style="margin-top:6px">${t('To repair (copies the base disk onto the mirror where they differ), over SSH:')} <code>nas-raid repair --confirm REPAIR --yes</code>, ${t('then a full check (nas-raid verify) and a restart. Details: docs/XRAID.md §5.')}</div>`;
@@ -1248,8 +1266,17 @@ $('#xrb').onclick = $('#xrzc').onclick = async ev=>{
     $('#xrpd').dataset.d = d; $('#xrpc').checked = false; $('#xrpi').value = '';
     $('#xrpw').textContent = t('Disk {0}: {1}, {2}. Copied from {3}.', '/dev/'+d, dk.model || '?', dk.gb ? dk.gb+' '+t('GB') : '?', ev.target.dataset.s);
     $('#xrpl').textContent = t('Type “{0}” to confirm (this word stays in English, in capitals):', XRP_WORD); xrpCheck(); $('#xrpd').showModal(); }
+  else if(a==='expand'){ $('#xepc').checked = false; $('#xepi').value = '';
+    $('#xepw').textContent = t('Volume: {0} now, {1} after the expansion.', Math.round(ev.target.dataset.v * 512 / 1e9) + ' ' + t('GB'), Math.round(ev.target.dataset.g * 512 / 1e9) + ' ' + t('GB'));
+    $('#xepl').textContent = t('Type “{0}” to confirm (this word stays in English, in capitals):', XEP_WORD); xepCheck(); $('#xepd').showModal(); }
   else if(a==='log'){ $('#logf').value = 'storage'; location.hash = 'logs'; }
 };
+// expanding the X-RAID once both disks are larger (nas-raid expand): warning, tick box AND typed word
+const XEP_WORD = 'EXPAND';
+function xepCheck(){ $('#xepgo').disabled = !($('#xepc').checked && $('#xepi').value.trim() === XEP_WORD); }
+$('#xepc').onchange = xepCheck; $('#xepi').oninput = xepCheck;
+$('#xepgo').onclick = async ()=>{ $('#xepd').close(); toast(t('Expanding the X-RAID…'));
+  try{ toast((await post('raid_expand', 'confirm='+XEP_WORD+'&yes=1')).msg); }catch(e){ toastErr(t('Error: {0}', e.message)); } loadStk(); };
 // rebuilding the X-RAID on a replacement disk (nas-raid replace): warning, tick box AND typed word
 const XRP_WORD = 'REPLACE';
 function xrpCheck(){ $('#xrpgo').disabled = !($('#xrpc').checked && $('#xrpi').value.trim() === XRP_WORD); }

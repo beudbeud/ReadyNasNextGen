@@ -141,6 +141,7 @@ bays, for the page and for scripts; it is computed from the `xraid` object
 | `raid_verify`, `raid_quick` | none (start a mirror check) |
 | `raid_quick_accept` | `confirm=ACCEPT`, `yes=1` |
 | `raid_replace` | `disk=sdX`, `confirm=REPLACE`, `yes=1`: the disk takes the place of the missing X-RAID disk and is rebuilt (`nas-raid replace`, docs/XRAID.md §6.1) |
+| `raid_expand` | `confirm=EXPAND`, `yes=1`: both X-RAID disks larger than the X-RAID (`grow` > 0 in the storage status): the X-RAID, its partitions, LVM and `/c` are grown, then the mirror is copied again (`nas-raid expand`, docs/XRAID.md §6.2) |
 | `xraid_rw` | `on=0`, or `on=1&confirm=WRITE&yes=1` |
 | `flexraid_rw` | the same for `FLEXRAID_RW` (Flex-RAID RAID 1, RAID 5 and RAID 0 volumes, docs/XRAID.md §10); 409 outside the Flex-RAID modes |
 | `update_upload` | the update package as the raw body |

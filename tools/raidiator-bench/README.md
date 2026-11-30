@@ -190,3 +190,14 @@ identical, then an ordinary rw mount with the file written during the
 rebuild. The base replaced likewise: its MBR back from the superblock,
 byte-identical to RAIDiator's, rebuilt from the mirror in 222 s, healthy at
 the stop. Phases A-C: 15/15 again.
+
+Expansion (phase F, `ONLY_F=1`, 2026-11-30, 9/11; the 2 failures were the
+size checks of the script, which assumed section 1 at 4,096,032 as on the
+NAS's disks while the key's starts at 65,568: the superblock had no reason
+and section 1 ended at the new V, checked by hand; the checks now compare
+`XR_V`): both fake disks replaced one after the other by disks twice as big
+filled with 0xFF, each rebuilt; `nas-raid expand`: read-write at once with the
+whole mirror copied again, `/c` from 1,426,112 to 2,991,200 KiB, VG `c` on 2
+PVs, the mark removed; at the stop a healthy X-RAID, the legs identical up to
+the new V (the 0xFF area included), `e2fsck -fn` clean, then an ordinary rw
+mount with the files written before and after the expansion.
