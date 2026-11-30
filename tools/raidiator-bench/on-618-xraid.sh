@@ -20,6 +20,10 @@
 #      identical and the superblock clean; then an ordinary rw mount
 #   C. another crash, the resync slowed down, the base failed during it:
 #      nothing recorded on the mirror, read-only (resync_base_failed)
+#   D. the mirror replaced (failure recorded, the fake disk zeroed: a blank
+#      disk), nas-raid replace: rebuilt from the base while in use, stopped
+#      mid-way and resumed, then a healthy X-RAID, the legs identical
+#   E. the base replaced likewise: rebuilt from the mirror, its MBR back
 set -u
 B=$1; KEY=$2; W=$3; BL=$4
 LOG=$W/xraid.log
@@ -141,6 +145,61 @@ read -r mode why < "$W/run/nas-raid.mode"
 check "watch: nothing recorded on the incomplete mirror, read-only (got: $mode${why:+ $why})" sh -c "grep -q 'base failed during the resync' '$W/state/log' && ! grep -q 'xraid-sb fail' '$W/state/log' && [ '$mode' = xraid-ro ] && echo '$why' | grep -q resync_base_failed"
 r=$(sbsum)
 check "no failure written on the superblocks (reasons: $r)" sh -c "! echo '$r' | grep -q degraded"
+$NR unmount >> "$LOG" 2>&1
+
+# D. the mirror replaced by a blank disk (NAS off), rebuilt under 6.18
+# (C left the mirror incomplete; it is now failed for good, the base is the source)
+rm -f "$W/state/xraid-resync"
+mkdir -p "$W/bin"; ln -sf "$B/xraid-info" "$W/bin/xraid-info"
+# IDENTIFY of the fake new disk (a dm device has none): a model, LBA48
+dd if=/dev/zero of="$W/id.bin" bs=512 count=1 2>/dev/null
+printf 'BENCH DISK' | dd of="$W/id.bin" bs=1 seek=54 conv=notrunc 2>/dev/null
+printf '\004' | dd of="$W/id.bin" bs=1 seek=166 conv=notrunc 2>/dev/null
+printf '#!/bin/sh\n[ "$1" = replace ] && exec %s/xraid-sb --identify %s/id.bin "$@"\nexec %s/xraid-sb "$@"\n' "$B" "$W" "$B" > "$W/bin/xraid-sb"; chmod 755 "$W/bin/xraid-sb"
+export NAS_RAID_BIN=$W/bin NAS_RAID_CHANNELS="/dev/mapper/rbx-mirror:1 /dev/mapper/rbx-base:2"
+blank() { dd if=/dev/zero of="$1" bs=1048576 count=$((N / 2048)) 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches; }
+$B/xraid-sb fail /dev/mapper/rbx-base >> "$LOG" 2>&1
+blank /dev/mapper/rbx-mirror
+$NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
+check "the mirror swapped for a blank disk: read-only on the base (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-ro ] && echo '$why' | grep -q missing_disk && grep -q '^written after the resync' /c/after.txt"
+echo 200 > /proc/sys/dev/raid/speed_limit_max	# KiB/s: the rebuild lasts
+$NR replace /dev/mapper/rbx-mirror --confirm REPLACE --yes >> "$LOG" 2>&1
+read -r mode why < "$W/run/nas-raid.mode"
+check "replace: read-write at once, the new mirror rebuilt from the base (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ '$why' = rebuild_in_progress ] && grep -q 'resync\|recovery' /proc/mdstat"
+check "the new mirror: sector 0 left zero, WGam at N-2" sh -c "[ -z \"\$(dd if=/dev/mapper/rbx-mirror bs=512 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' 0\n')\" ] && dd if=/dev/mapper/rbx-mirror bs=512 skip=$((N - 2)) count=1 2>/dev/null | head -c 4 | grep -q WGam"
+echo "written during the rebuild" > /c/during.txt; sync
+$NR unmount >> "$LOG" 2>&1
+check "stopped during the rebuild: the new mirror still being rebuilt" sh -c "$B/xraid-info /dev/mapper/rbx-base /dev/mapper/rbx-mirror | grep -q \"^XR_REBUILD='/dev/mapper/rbx-mirror'\""
+echo "$SPEED" > /proc/sys/dev/raid/speed_limit_max
+$NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
+check "next mount: the rebuild starts again (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ '$why' = rebuild_in_progress ]"
+n=0; while grep -q 'resync\|recovery' /proc/mdstat && [ $n -lt 1800 ]; do sleep 2; n=$((n + 2)); done
+check "rebuild over in $n s ([UU] both)" sh -c "! grep -q 'resync\|recovery' /proc/mdstat && [ \$(grep -c '\[UU\]' /proc/mdstat) -ge 2 ]"
+$NR unmount >> "$LOG" 2>&1
+r=$(sbsum)
+check "stop after the rebuild: a healthy X-RAID, both disks online (reasons: ${r:-none})" sh -c "[ -z '$r' ] && grep -q 'rbx-mirror rebuilt: both disks online' '$W/state/log'"
+check "the two legs identical (sections)" test "$(legs)" = 1
+$NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
+check "then an ordinary read-write mount, the files there (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ -z '$why' ] && grep -q '^written during the rebuild' /c/during.txt && grep -q '^volume c of the test' /c/hello.txt"
+$NR unmount >> "$LOG" 2>&1
+
+# E. the base replaced: rebuilt from the mirror, its partition table from the superblock
+$B/xraid-sb fail /dev/mapper/rbx-mirror >> "$LOG" 2>&1
+blank /dev/mapper/rbx-base
+$NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
+check "the base swapped for a blank disk: read-only on the mirror (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-ro ] && echo '$why' | grep -q missing_disk && grep -q '^written during the rebuild' /c/during.txt"
+$NR replace /dev/mapper/rbx-base --confirm REPLACE --yes >> "$LOG" 2>&1
+read -r mode why < "$W/run/nas-raid.mode"
+check "replace: read-write, the new base rebuilt from the mirror (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ '$why' = rebuild_in_progress ] && grep -q 'rbx-base rebuilt from /dev/mapper/rbx-mirror' '$W/state/log'"
+check "the new base: its MBR back from the superblock, as RAIDiator wrote it" sh -c "dd if=/dev/mapper/rbx-base bs=512 count=1 2>/dev/null | cmp -s - '$BL/base_0.bin'"
+n=0; while grep -q 'resync\|recovery' /proc/mdstat && [ $n -lt 1800 ]; do sleep 2; n=$((n + 2)); done
+check "rebuild over in $n s" sh -c "! grep -q 'resync\|recovery' /proc/mdstat"
+$NR unmount >> "$LOG" 2>&1
+r=$(sbsum)
+check "stop after the rebuild: a healthy X-RAID (reasons: ${r:-none})" test -z "$r"
+check "the two legs identical (sections)" test "$(legs)" = 1
+$NR mount >> "$LOG" 2>&1; read -r mode why < "$W/run/nas-raid.mode"
+check "then an ordinary read-write mount, the files there (got: $mode${why:+ $why})" sh -c "[ '$mode' = xraid-rw ] && [ -z '$why' ] && grep -q '^written during the rebuild' /c/during.txt && grep -q '^volume c of the test' /c/hello.txt"
 $NR unmount >> "$LOG" 2>&1
 restore; trap - EXIT
 check "the NAS's own /c back" grep -q ' /c ' /proc/mounts

@@ -178,3 +178,15 @@ altered), the next mount rw with the mirror resynchronised from the base
 superblock clean and the legs identical, then an ordinary rw mount; another
 crash with the base failed during the resync: nothing recorded on the mirror,
 read-only (`resync_base_failed`); the NAS's /c back read-write.
+
+Disk replacement (phases D and E, 2026-11-30, 31/31 with the zero-sector
+check fixed afterwards: `od` printed `*` for repeated lines; the disk was
+read again by hand, sector 0 zero and `WGam` at N - 2): the mirror swapped for
+a blank fake disk, read-only on the base (`missing_disk`); `nas-raid replace`
+read-write at once (`rebuild_in_progress`, md11 `[U_]` recovery); stopped
+mid-way, the new disk still `ready` (state 8), the rebuild started again at
+the next mount and over in 256 s; at the stop both disks online, the legs
+identical, then an ordinary rw mount with the file written during the
+rebuild. The base replaced likewise: its MBR back from the superblock,
+byte-identical to RAIDiator's, rebuilt from the mirror in 222 s, healthy at
+the stop. Phases A-C: 15/15 again.

@@ -400,6 +400,14 @@ dialog h3{margin:0 0 8px;font-size:16px}
 <p class="small"><span id="xqal"></span><br><input class="inp" id="xqai" aria-labelledby="xqal" autocomplete="off" spellcheck="false" style="width:100%"></p>
 <div class="btns"><span class="sp"></span><button class="b" value="cancel">Cancel</button><button class="b danger" type="button" id="xqago" disabled>Accept</button></div>
 </form></dialog>
+<dialog id="xrpd"><form method="dialog">
+<h3>Rebuild the X-RAID on this disk</h3>
+<p class="small" style="color:var(--bad)">Everything on this disk is erased. It takes the place of the missing X-RAID disk, as RAIDiator does when a disk is replaced: the other disk is copied onto it while /c stays usable (several hours on big disks; a restart starts the copy over). Until the end, your data exist on one disk only. What is written on the disks follows RAIDiator’s own code, but has not been checked under RAIDiator yet.</p>
+<p class="small" id="xrpw"></p>
+<p><label><input type="checkbox" id="xrpc"> This disk can be erased.</label></p>
+<p class="small"><span id="xrpl"></span><br><input class="inp" id="xrpi" aria-labelledby="xrpl" autocomplete="off" spellcheck="false" style="width:100%"></p>
+<div class="btns"><span class="sp"></span><button class="b" value="cancel">Cancel</button><button class="b danger" type="button" id="xrpgo" disabled>Rebuild</button></div>
+</form></dialog>
 <div class="overlay" id="ov"><div id="ovt"></div></div>
 
 <script>
@@ -708,6 +716,15 @@ const I18N = {
   "Quick check": ["Vérification rapide", "Schnellprüfung"],
   "Accept the quick check…": ["Accepter la vérification rapide…", "Schnellprüfung akzeptieren …"],
   "Accept the quick check": ["Accepter la vérification rapide", "Schnellprüfung akzeptieren"],
+  "Rebuild the X-RAID on this disk": ["Reconstruire l’X-RAID sur ce disque", "X-RAID auf dieser Platte neu aufbauen"],
+  "Rebuild the X-RAID on {0}…": ["Reconstruire l’X-RAID sur {0}…", "X-RAID auf {0} neu aufbauen …"],
+  "Rebuild": ["Reconstruire", "Neu aufbauen"],
+  "This disk can be erased.": ["Ce disque peut être effacé.", "Diese Platte darf gelöscht werden."],
+  "Everything on this disk is erased. It takes the place of the missing X-RAID disk, as RAIDiator does when a disk is replaced: the other disk is copied onto it while /c stays usable (several hours on big disks; a restart starts the copy over). Until the end, your data exist on one disk only. What is written on the disks follows RAIDiator’s own code, but has not been checked under RAIDiator yet.": ["Tout le contenu de ce disque est effacé. Il prend la place du disque X-RAID manquant, comme le fait RAIDiator quand on remplace un disque : l’autre disque est recopié dessus pendant que /c reste utilisable (plusieurs heures sur de gros disques ; un redémarrage relance la copie depuis le début). Jusqu’à la fin, vos données n’existent que sur un seul disque. Ce qui est écrit sur les disques suit le code de RAIDiator, mais n’a pas encore été vérifié sous RAIDiator.", "Alles auf dieser Platte wird gelöscht. Sie ersetzt die fehlende X-RAID-Platte, wie RAIDiator beim Plattentausch: die andere Platte wird darauf kopiert, während /c nutzbar bleibt (mehrere Stunden bei großen Platten; ein Neustart beginnt die Kopie von vorn). Bis zum Ende liegen Ihre Daten nur auf einer Platte. Was auf die Platten geschrieben wird, folgt dem Code von RAIDiator, wurde unter RAIDiator aber noch nicht geprüft."],
+  "Disk {0}: {1}, {2}. Copied from {3}.": ["Disque {0} : {1}, {2}. Recopié depuis {3}.", "Platte {0}: {1}, {2}. Kopiert von {3}."],
+  "To rebuild the X-RAID on {0}, allow writing on the X-RAID first.": ["Pour reconstruire l’X-RAID sur {0}, autorisez d’abord l’écriture sur l’X-RAID.", "Um das X-RAID auf {0} neu aufzubauen, zuerst das Schreiben auf dem X-RAID erlauben."],
+  "a replacement disk is being rebuilt from the other one (as RAIDiator does)": ["un disque de remplacement est reconstruit depuis l’autre (comme le fait RAIDiator)", "eine Ersatzplatte wird aus der anderen neu aufgebaut (wie bei RAIDiator)"],
+  "Rebuilding the X-RAID…": ["Reconstruction de l’X-RAID…", "X-RAID wird neu aufgebaut …"],
   "Accept": ["Accepter", "Akzeptieren"],
   "I accept this residual risk.": ["J’accepte ce risque résiduel.", "Ich akzeptiere dieses Restrisiko."],
   "no difference, unclean superblock: confirmation needed": ["aucune différence, superbloc non propre : confirmation nécessaire", "kein Unterschied, Superblock nicht sauber: Bestätigung nötig"],
@@ -1051,7 +1068,8 @@ const NR = {rw_disabled:'writing disabled (switch “Allow writing on the X-RAID
   failure_unrecorded:'a failed disk could not be recorded: read-only until checked', sb_not_writable:'the md superblocks could not take a disk failure: read-only',
   mark_write_failed:'the crash mark could not be written: read-only',
   resync_after_unclean_stop:'unclean stop: the mirror is being resynchronised from the base disk (as RAIDiator does)',
-  resync_base_failed:'the base disk failed while the mirror was being resynchronised: read-only, check the disks'};
+  resync_base_failed:'the base disk failed while the mirror was being resynchronised: read-only, check the disks',
+  rebuild_in_progress:'a replacement disk is being rebuilt from the other one (as RAIDiator does)'};
 // reasons of an md array of RAIDiator with X-RAID off (xraid-info flexraid)
 const FRR = {degraded:'a member is missing or not in sync', stale_member:'a member is out of date', unclean:'not cleanly stopped by RAIDiator',
   missing_member:'a member is missing: not readable', sizes_differ:'members of different sizes: not readable',
@@ -1156,6 +1174,14 @@ async function loadStk(d){
   }
   if(fr) z += `<div class="row"><label><input type="checkbox" id="xrw" ${stk.flexraid_rw==='yes'?'checked':''}> ${t('Allow writing on the Flex-RAID volumes')}</label></div>`;
   if(q.accept===1 && !busy) z += `<div class="btns" style="margin-top:8px"><button class="b danger" data-x="qaccept">${t('Accept the quick check…')}</button></div>`;
+  // one X-RAID disk present, a disk without X-RAID superblock on the other bay: nas-raid replace
+  const lone = !fr && stk.mode==='xraid-ro' && !!x.base !== !!x.mirror ? (x.base || x.mirror) : '';
+  const cand = lone ? (x.disks||[]).find(d=>!d.role && d.copies==='' && d.path!==lone) : null;
+  if(cand && !busy){
+    const dn = cand.path.replace(/^\/dev\//, '');
+    if(stk.xraid_rw==='yes') z += `<div class="btns" style="margin-top:8px"><button class="b danger" data-x="replace" data-d="${esc(dn)}" data-s="${esc(lone)}">${esc(t('Rebuild the X-RAID on {0}…', cand.path))}</button></div>`;
+    else z += `<div style="margin-top:6px">${esc(t('To rebuild the X-RAID on {0}, allow writing on the X-RAID first.', cand.path))}</div>`;
+  }
   if(v.state==='differences' || q.state==='differences'){
     h += `<div style="color:var(--bad);margin-top:6px">${t('The disks differ: see the sensitive zone below.')}</div>`;
     z += `<div style="margin-top:6px">${t('To repair (copies the base disk onto the mirror where they differ), over SSH:')} <code>nas-raid repair --confirm REPAIR --yes</code>, ${t('then a full check (nas-raid verify) and a restart. Details: docs/XRAID.md §5.')}</div>`;
@@ -1218,8 +1244,18 @@ $('#xrb').onclick = $('#xrzc').onclick = async ev=>{
   else if(a==='quick'){ if(!confirm(t('Quick check (1 to 3 minutes, read-only): compares the two disks where a power cut during a write most likely leaves them different (ext3 journals, file system and LVM metadata, partition table), plus random samples elsewhere. It does not prove the disks identical: file data written at the time of the cut may still differ outside these areas (only the full check reads everything). Start?'))) return;
     try{ toast((await post('raid_quick')).msg); }catch(e){ toastErr(t('Error: {0}', e.message)); } setTimeout(loadStk, 2000); }
   else if(a==='qaccept'){ $('#xqac').checked = false; $('#xqai').value = ''; $('#xqal').textContent = t('Type “{0}” to confirm (this word stays in English, in capitals):', XQA_WORD); xqaCheck(); $('#xqad').showModal(); }
+  else if(a==='replace'){ const d = ev.target.dataset.d, dk = ((last && last.disks || []).find(k=>k.dev===d)) || {};
+    $('#xrpd').dataset.d = d; $('#xrpc').checked = false; $('#xrpi').value = '';
+    $('#xrpw').textContent = t('Disk {0}: {1}, {2}. Copied from {3}.', '/dev/'+d, dk.model || '?', dk.gb ? dk.gb+' '+t('GB') : '?', ev.target.dataset.s);
+    $('#xrpl').textContent = t('Type “{0}” to confirm (this word stays in English, in capitals):', XRP_WORD); xrpCheck(); $('#xrpd').showModal(); }
   else if(a==='log'){ $('#logf').value = 'storage'; location.hash = 'logs'; }
 };
+// rebuilding the X-RAID on a replacement disk (nas-raid replace): warning, tick box AND typed word
+const XRP_WORD = 'REPLACE';
+function xrpCheck(){ $('#xrpgo').disabled = !($('#xrpc').checked && $('#xrpi').value.trim() === XRP_WORD); }
+$('#xrpc').onchange = xrpCheck; $('#xrpi').oninput = xrpCheck;
+$('#xrpgo').onclick = async ()=>{ $('#xrpd').close(); toast(t('Rebuilding the X-RAID…'));
+  try{ toast((await post('raid_replace', 'disk='+encodeURIComponent($('#xrpd').dataset.d)+'&confirm='+XRP_WORD+'&yes=1')).msg); }catch(e){ toastErr(t('Error: {0}', e.message)); } loadStk(); };
 
 // Answers prepared by the collector, read as static files (/cache/<key>.json, no
 // CGI on the NAS); through the API when the file is missing (404: cache emptied

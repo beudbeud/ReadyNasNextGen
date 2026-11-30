@@ -22,7 +22,8 @@ without touching the original firmware.
   the box, only SMB, the web interface and SSH run.
 - **Your existing disks**, used as RAIDiator left them:
   - **X-RAID**: mounted read-only by default, or read-write behind a switch. RAIDiator's
-    superblock is kept up to date, so RAIDiator can still read the disks.
+    superblock is kept up to date, so RAIDiator can still read the disks. A failed disk
+    can be replaced with the NAS off: the mirror is rebuilt while `/c` stays in use.
   - **Flex-RAID** (X-RAID switched off): RAID 1, RAID 0 and RAID 5 volumes. They are
     read-only by default, or read-write behind a switch. A RAID 1 or RAID 5 is
     resynchronised after a power cut, and a failed disk is recorded the way RAIDiator does
@@ -111,9 +112,11 @@ This needs the relay add-on 1.1 or later. Details:
 - **Boot through the original firmware**: the NAS boots RAIDiator's 2.6.17 kernel first,
   and the relay then hands over to 6.18. The stick must stay ext3. Not tested yet: the
   fallback after a power cut during a 6.18 boot.
-- **Some disk operations still need RAIDiator**: replacing a disk and rebuilding the
-  array, expanding a volume, and creating arrays. Start RAIDiator once for them
-  ([docs/XRAID.md §6](docs/XRAID.md#6-md-disabled-for-now-replacement-and-expansion)).
+- **Some disk operations still need RAIDiator**: expanding a volume, replacing a disk of
+  a Flex-RAID, and creating arrays. Start RAIDiator once for them
+  ([docs/XRAID.md §6](docs/XRAID.md#6-replacing-a-disk-expansion-md-disabled)).
+- **Replacing an X-RAID disk** works with the NAS off only (no hot swap), and has not been
+  tried on real disks yet.
 - **X-RAID after an unclean stop** (power cut, forced restart while writing): with writing
   switched on, `/c` comes back read-write and its mirror is copied again from the base
   disk, as RAIDiator does. This takes several hours on big disks, and starts over if the

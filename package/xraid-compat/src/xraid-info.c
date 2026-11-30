@@ -506,6 +506,17 @@ static int analyse(int argc, char **argv, int k)
 	key_s("BASE", base >= 0 ? D[base].path : "");
 	key_s("MIRROR", mirror >= 0 ? D[mirror].path : "");
 	key_s("READ_DISK", rd >= 0 ? D[rd].path : "");
+	/* a replacement disk being rebuilt ("ready", state 8) from the other,
+	 * online member: the target of the copy (nas-raid resumes it) */
+	{
+		int t = -1;
+		if (base >= 0 && mirror >= 0) {
+			unsigned sb_ = be32(sb + 0x200 + 128 * D[base].channel + 0x10), sm = be32(sb + 0x200 + 128 * D[mirror].channel + 0x10);
+			if (sb_ == 8 && sm == 1) t = base;
+			if (sm == 8 && sb_ == 1) t = mirror;
+		}
+		key_s("REBUILD", t >= 0 ? D[t].path : "");
+	}
 	key_n("SAMPLES", (u64)(diff == -2 ? 0 : k));
 	if (diff >= 0)
 		key_n("DIFFERENCES", (u64)diff);

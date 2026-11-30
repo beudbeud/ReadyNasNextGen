@@ -173,7 +173,8 @@ export NAS_RAID_ROOT=$R
 # xraid-info and xraid-sb wrapped: their arguments go to xi.log / cmd.log
 mv "$R/bin/xraid-info" "$R/bin/xraid-info.real"
 printf '#!/bin/sh\necho "xraid-info $*" >> "%s/xi.log"\nexec "%s/bin/xraid-info.real" "$@"\n' "$T" "$R" > "$R/bin/xraid-info"; chmod 755 "$R/bin/xraid-info"
-printf '#!/bin/sh\necho "xraid-sb $*" >> "%s/cmd.log"\nexec "%s/bin/xraid-sb.real" "$@"\n' "$T" "$R" > "$R/bin/xraid-sb"; chmod 755 "$R/bin/xraid-sb"
+# (replace: the IDENTIFY data from a file, an image has none)
+printf '#!/bin/sh\necho "xraid-sb $*" >> "%s/cmd.log"\n[ "$1" = replace ] && exec "%s/bin/xraid-sb.real" --identify "%s/id.bin" "$@"\nexec "%s/bin/xraid-sb.real" "$@"\n' "$T" "$R" "$T" "$R" > "$R/bin/xraid-sb"; chmod 755 "$R/bin/xraid-sb"
 sampled() { grep -q -- '--samples [1-9]' "$T/xi.log"; }
 nr() { NAS_RAID_DISKS="$DISKS" $SH "$SRC/nas-raid" "$@"; }
 mode_of() { cut -d' ' -f1 "$R/var/run/nas-raid.mode"; }
@@ -233,7 +234,7 @@ check "clean again: an ordinary rw mount (--assume-clean)" "[ \"\$(mode_of)\" = 
 echo repair > "$R/sys/block/md11/md/sync_action"; nr unmount 2>/dev/null >/dev/null; echo idle > "$R/sys/block/md11/md/sync_action"
 nr mount 2>/dev/null >/dev/null; mdstat '[_U]'; : > "$T/cmd.log"
 echo "/dev/mapper/c-c /c ext4 rw 0 0" > "$R/proc/mounts"; nr watch 2>/dev/null >/dev/null; mdstat '[UU]'; : > "$R/proc/mounts"
-check "base fails during the resync: nothing recorded on the incomplete mirror, read-only" "! grep -q 'xraid-sb fail' '$T/cmd.log' && grep -q 'base failed during the resync' '$R/var/lib/nas-raid/log' && [ \"\$(mode_of)\" = xraid-ro ]"
+check "base fails during the resync: nothing recorded on the incomplete mirror, read-only" "! grep -q 'xraid-sb fail' '$T/cmd.log' && grep -q 'failed during the resync' '$R/var/lib/nas-raid/log' && [ \"\$(mode_of)\" = xraid-ro ]"
 nr unmount 2>/dev/null >/dev/null
 check "base failed during the resync, at the stop too: nothing recorded" "! grep -q 'xraid-sb fail' '$T/cmd.log'"
 rm -f "$R/var/lib/nas-raid/xraid-resync" "$R/var/lib/nas-raid/xraid-dirty"; nr verify 2>/dev/null >/dev/null
@@ -304,9 +305,10 @@ check "different mirror: found by the comparison before rw, nothing written" "sa
 nr repair 2>/dev/null >/dev/null; rc=$?
 check "repair: refused without confirmation" "[ $rc != 0 ]"
 nr unmount 2>/dev/null >/dev/null
-DISKS="$T/sync/sda.img $T/sync/sdb.img"
+DISKS="$T/sync/sda.img $T/sync/sdb.img"; : > "$T/cmd.log"
 nr mount 2>/dev/null >/dev/null
-check "unfinished synchronisation: read-only" "grep -q 'xraid-ro sync_in_progress' '$R/var/run/nas-raid.mode'"
+check "rebuild left by RAIDiator (mirror \"ready\"): resumed read-write from the base, as RAIDiator does" "grep -qx 'xraid-rw rebuild_in_progress' '$R/var/run/nas-raid.mode'"
+check "resumed rebuild: superblock marked in use first (a stop before the end: RAIDiator copies every section again)" "reasons sync | grep -q '^unclean_shutdown ' && grep -q 'xraid-sb dirty' '$T/cmd.log'"
 nr unmount 2>/dev/null >/dev/null
 # without the writer: no rw
 python3 "$HERE/make-images.py" "$T/c2" clean > /dev/null; DISKS="$T/c2/sda.img $T/c2/sdb.img"; mv "$R/bin/xraid-sb" "$R/bin/xraid-sb.off"; : > "$T/cmd.log"
@@ -543,6 +545,117 @@ nr unmount 2>/dev/null >/dev/null
 DISKS="$T/clean/sda.img $T/clean/sdb.img"; : > "$T/cmd.log"; nr mount 2>/dev/null >/dev/null
 check "X-RAID present: no Flex-RAID array mapped, its status cached anyway (empty)" "mode_of | grep -q '^xraid-' && ! grep -q 'fr-md' '$T/cmd.log' && [ \"\$(cat '$R/var/run/flexraid.json')\" = '{\"arrays\":[]}' ]"
 nr unmount 2>/dev/null >/dev/null
+
+# ---------- replacing a disk (cold swap) ----------
+# IDENTIFY of the new disk as 6.18 gives it (words in CPU order, big-endian):
+# blanks in the strings, LBA48
+python3 - "$T/id.bin" <<'EOF'
+import struct, sys
+w = [0] * 256
+def txt(lo, t, n):
+    b = t.ljust(2 * n).encode()
+    for i in range(n):
+        w[lo + i] = b[2 * i] << 8 | b[2 * i + 1]
+txt(10, "     SN 0001", 10); txt(23, "FW1", 4); txt(27, "TEST  DISK", 20)
+w[47] = 0x8010; w[60], w[61] = 0x1234, 0x0056; w[83] = 0x0400; w[100], w[101] = 0x5678, 0x0012
+open(sys.argv[1], "wb").write(b"".join(struct.pack(">H", x) for x in w))
+EOF
+# sbq IMAGE EXPR: EXPR on the image's superblock copies (s = current, cs = all 4),
+# sectors 0-1 (head) and N-2 (wgam)
+sbq() { python3 - "$@" <<'EOF'
+import os, struct, sys
+p, expr = sys.argv[1], sys.argv[2]
+n = os.path.getsize(p) // 512
+f = open(p, "rb")
+def at(lba, k):
+    f.seek(lba * 512); return f.read(k)
+cs = [at(n - o, 24 * 512) for o in (4096, 4072, 4048, 4024)]
+s = cs[0]; head = at(0, 1024); wgam = at(n - 2, 512)
+be = lambda o: struct.unpack_from(">I", s, o)[0]
+st = lambda c: be(0x200 + 128 * c + 0x10)
+sec = [s[0x800 + 32 * i: 0x820 + 32 * i] for i in range(2)]
+slot = lambda c: s[0x14E0 + 512 * s[0x200 + 128 * c + 3]: 0x16E0 + 512 * s[0x200 + 128 * c + 3]]
+sys.exit(0 if eval(expr) else 1)
+EOF
+}
+blank() { rm -f "$1"; truncate -s $((8388608 * 512)) "$1"; }
+XR=$T/rp; python3 "$HERE/make-images.py" "$XR" clean > /dev/null; cp --sparse=always "$XR/sda.img" "$T/rp-old-sda.img"; cp --sparse=always "$XR/sdb.img" "$T/rp-old-sdb.img"
+"$XS" fail "$XR/sdb.img" > /dev/null; blank "$XR/sda.img"	# mirror failed, swapped for a blank disk
+h=$(md5sum "$XR"/*.img "$T/rp-old-sda.img")
+"$XS" --identify "$T/id.bin" replace "$XR/sdb.img" "$XR/sda.img" 2 2>/dev/null; rc1=$?
+"$XS" --identify "$T/id.bin" replace "$XR/sdb.img" "$T/rp-old-sda.img" 1 2>/dev/null; rc2=$?
+truncate -s $((4194304 * 512)) "$T/small.img"; "$XS" --identify "$T/id.bin" replace "$XR/sdb.img" "$T/small.img" 1 2>/dev/null; rc3=$?
+"$XS" --identify "$T/id.bin" replace "$XR/sdb.img" "$XR/sdb.img" 1 2>/dev/null; rc4=$?
+check "xraid-sb replace: refused (nothing written) on the wrong channel, onto a disk with an X-RAID superblock, a smaller disk, the survivor itself" "[ $rc1 = 1 ] && [ $rc2 = 1 ] && [ $rc3 = 1 ] && [ $rc4 = 1 ] && [ \"\$(md5sum '$XR'/*.img '$T/rp-old-sda.img')\" = \"$h\" ]"
+"$XS" --identify "$T/id.bin" replace "$XR/sdb.img" "$XR/sda.img" 1 > /dev/null; rc=$?
+sbq "$XR/sda.img" 'all(c == s for c in cs) and head == bytes(1024) and wgam == b"WGam" + bytes(508) and s[0x1460:0x14E0] == s[0x280:0x300] and st(1) == 8 and st(2) == 1 and (be(0x88), be(0x8C), be(0x90), be(0x84) & 1) == (1, 1, 1, 0) and all(x[7] == 0 and x[4] == 3 and x[8:12] == bytes(4) for x in sec) and be(0x2D8) == 8388608 - 0x5000'; r1=$?
+sbq "$XR/sdb.img" 'all(c == s for c in cs) and s[0x1460:0x14E0] == s[0x300:0x380] and st(1) == 8 and st(2) == 1 and all(x[7] == 0 for x in sec)'; r2=$?
+check "xraid-sb replace (mirror): the new disk ready (state 8) on both disks, sectors 0-1 zero, WGam, 4 copies, counters 1/1/1, sections not in sync" "[ $rc = 0 ] && [ $r1 = 0 ] && [ $r2 = 0 ]"
+sbq "$XR/sda.img" 'slot(1)[20:40] == b"SN 0001".ljust(20, b"\0") and slot(1)[54:94] == b"TEST DISK".ljust(40, b"\0") and slot(1)[46:54] == b"FW1".ljust(8, b"\0") and slot(1)[94:96] == b"\x10\x80" and slot(1)[120:124] == b"\x00\x56\x12\x34" and slot(1)[200:208] == b"\0\0\0\0\x00\x12\x56\x78"'; r1=$?
+check "xraid-sb replace: diskid of the new disk in RAIDiator's layout (strings fixed as 2.6.17, words 47, 60-61, 100-103)" "[ $r1 = 0 ]"
+J=$("$R/bin/xraid-info" --json "$XR/sda.img" "$XR/sdb.img")
+check "xraid-sb replace: xraid-info sees the mirror being rebuilt from the base, superblocks agreeing" "js 'j[\"rebuild\"].endswith(\"rp/sda.img\") and j[\"base\"].endswith(\"rp/sdb.img\") and [d[\"state\"] for d in j[\"disks\"]] == [\"ready\", \"online\"] and \"superblocks_differ\" not in [r[\"code\"] for r in j[\"reasons\"]]'"
+"$XS" --identify "$T/id.bin" replace "$XR/sdb.img" "$XR/sda.img" 1 > /dev/null; rc=$?
+check "xraid-sb replace again (an interrupted replacement): accepted on the same disk" "[ $rc = 0 ] && sbq '$XR/sda.img' 'st(1) == 8'"
+"$XS" rebuilt "$XR/sdb.img" "$XR/sda.img" > /dev/null; rc=$?
+sbq "$XR/sda.img" 'all(c == s for c in cs) and st(1) == 1 and st(2) == 1 and be(0x1470) == 1 and (be(0x88), be(0x8C), be(0x90), be(0x94), be(0x84) & 1) == (2, 2, 0, 0, 1) and all(x[7] == 1 and x[4] == 3 for x in sec)'; r1=$?
+check "xraid-sb rebuilt: both online, counters 2/2/0/0, sections in sync, clean: xraid-info finds a healthy X-RAID" "[ $rc = 0 ] && [ $r1 = 0 ] && [ -z \"\$(reasons rp)\" ]"
+# against the superblocks before the failure: only ctime, the new disk's size and diskid slot, and the stale +8 marks
+only() { python3 -c "import sys; f=[int(x,16) for x in sys.argv[1].split(',') if x]; ok=lambda o: 0x18<=o<0x1c or 0x2D8<=o<0x2DC or 0x14E0<=o<0x16E0 or 0x808<=o<0x80c or 0x828<=o<0x82c; sys.exit(0 if all(map(ok,f)) else 1)" "$1"; }
+check "replace then rebuilt: nothing else changed on either disk (sb.py diff with the superblocks before the failure)" "only \"\$(python3 '$HERE/sb.py' diff '$T/rp-old-sda.img' '$XR/sda.img')\" && only \"\$(python3 '$HERE/sb.py' diff '$T/rp-old-sdb.img' '$XR/sdb.img')\""
+h=$(md5sum "$XR"/*.img); "$XS" rebuilt "$XR/sdb.img" "$XR/sda.img" 2>/dev/null; rc=$?
+check "xraid-sb rebuilt: refused when no disk is being rebuilt, nothing written" "[ $rc = 1 ] && [ \"\$(md5sum '$XR'/*.img)\" = \"$h\" ]"
+# the base replaced: it gets its partition table back from the superblock
+XB=$T/rb; python3 "$HERE/make-images.py" "$XB" clean > /dev/null
+"$XS" fail "$XB/sda.img" > /dev/null; blank "$XB/sdb.img"
+"$XS" --identify "$T/id.bin" replace "$XB/sda.img" "$XB/sdb.img" 2 > /dev/null; rc=$?
+sbq "$XB/sdb.img" 'head[:0x1C0] == bytes(0x1C0) and head[0x1C0:0x200] == s[0x318:0x358] and head[510:512] == b"\x55\xaa" and not any(head[512:]) and st(2) == 8'; r1=$?
+J=$("$R/bin/xraid-info" --json "$XB/sda.img" "$XB/sdb.img")
+check "xraid-sb replace (base): the new base gets its MBR from the superblock, rebuilt from the mirror, partitions found" "[ $rc = 0 ] && [ $r1 = 0 ] && js 'j[\"rebuild\"].endswith(\"rb/sdb.img\") and len(j[\"partitions\"]) == 3 and \"mbr_rebuilt\" not in [r[\"code\"] for r in j[\"reasons\"]]'"
+# a disk swapped while the NAS was off: its failure was never recorded
+XP=$T/rq; python3 "$HERE/make-images.py" "$XP" clean > /dev/null; blank "$XP/sda.img"
+"$XS" --identify "$T/id.bin" replace "$XP/sdb.img" "$XP/sda.img" 1 > /dev/null; rc=$?
+check "xraid-sb replace: a disk taken out while the NAS was off (still online in the superblock) is replaced too" "[ $rc = 0 ] && sbq '$XP/sdb.img' 'st(1) == 8 and (be(0x88), be(0x8C), be(0x90)) == (1, 1, 1)'"
+
+# nas-raid replace: the SATA channel of a disk from its SCSI host
+for d in sda:0 sdb:1; do mkdir -p "$T/hosts/host${d#*:}/target/x" "$R/sys/block/${d%:*}.img"; ln -sfn "$T/hosts/host${d#*:}/target/x" "$R/sys/block/${d%:*}.img/device"; done
+XN=$T/rn; python3 "$HERE/make-images.py" "$XN" clean > /dev/null; "$XS" fail "$XN/sdb.img" > /dev/null; blank "$XN/sda.img"
+cp "$R/etc/nas-raid.conf" "$T/nrconf.rp"; echo XRAID_RW=yes > "$R/etc/nas-raid.conf"
+DISKS="$XN/sda.img $XN/sdb.img"; : > "$T/cmd.log"; nr mount 2>/dev/null >/dev/null
+check "a blank disk in place of a member: read-only on the other one (missing_disk), nothing written" "mode_of | grep -qx xraid-ro && grep -q missing_disk '$R/var/run/nas-raid.mode' && ! grep -q 'mdadm\|xraid-sb' '$T/cmd.log'"
+h=$(md5sum "$XN"/*.img); nr replace "$XN/sda.img" > "$T/rp1" 2>&1; rc=$?
+echo XRAID_RW=no > "$R/etc/nas-raid.conf"; nr replace "$XN/sda.img" --confirm REPLACE --yes > "$T/rp2" 2>&1; rc2=$?; echo XRAID_RW=yes > "$R/etc/nas-raid.conf"
+nr replace "$XN/sdb.img" --confirm REPLACE --yes > "$T/rp3" 2>&1; rc3=$?
+check "nas-raid replace: refused without confirmation, without XRAID_RW=yes, onto the present disk; nothing written" "[ $rc != 0 ] && grep -q 'confirmation required' '$T/rp1' && [ $rc2 != 0 ] && [ $rc3 != 0 ] && [ \"\$(md5sum '$XN'/*.img)\" = \"$h\" ] && mode_of | grep -qx xraid-ro"
+: > "$T/cmd.log"; : > "$T/xi.log"; nr replace "$XN/sda.img" --confirm REPLACE --yes > /dev/null 2>&1; rc=$?
+check "nas-raid replace: xraid-sb replace from the present disk, the new one on SATA 0 (entry 1)" "[ $rc = 0 ] && grep -q \"^xraid-sb replace $XN/sdb.img $XN/sda.img 1\$\" '$T/cmd.log'"
+check "nas-raid replace: then read-write (rebuild_in_progress), the present disk alone, the new one added (md recovers it from the source only), no sample comparison" "grep -qx 'xraid-rw rebuild_in_progress' '$R/var/run/nas-raid.mode' && grep -q \"^dmsetup create xr-a-s1 --table 0 [0-9]* linear $XN/sdb.img \" '$T/cmd.log' && grep -q '^mdadm --build /dev/md11 --level=1 --raid-devices=2 --assume-clean /dev/mapper/xr-a-s1 missing\$' '$T/cmd.log' && grep -q '^mdadm /dev/md11 --add /dev/mapper/xr-b-s1\$' '$T/cmd.log' && ! sampled"
+mdstat '[U_]'; echo recover > "$R/sys/block/md11/md/sync_action"; : > "$T/cmd.log"
+echo "/dev/mapper/c-c /c ext4 rw 0 0" > "$R/proc/mounts"; nr watch 2>/dev/null >/dev/null; : > "$R/proc/mounts"
+check "watch during the recovery ([U_], recover): not a failure, nothing done" "[ ! -s '$T/cmd.log' ] && grep -qx 'xraid-rw rebuild_in_progress' '$R/var/run/nas-raid.mode'"
+nr unmount 2>/dev/null >/dev/null; mdstat '[UU]'
+check "stopped during the rebuild: nothing recorded, the new disk still being rebuilt" "! grep -q 'xraid-sb' '$T/cmd.log' && sbq '$XN/sdb.img' 'st(1) == 8'"
+echo idle > "$R/sys/block/md11/md/sync_action"; : > "$T/cmd.log"; nr mount 2>/dev/null >/dev/null
+check "next mount: the rebuild starts again (the new disk added again)" "grep -qx 'xraid-rw rebuild_in_progress' '$R/var/run/nas-raid.mode' && grep -q '^mdadm /dev/md11 --add /dev/mapper/xr-b-s1\$' '$T/cmd.log'"
+: > "$T/cmd.log"; nr unmount 2>/dev/null >/dev/null
+check "rebuild over at the stop: xraid-sb rebuilt, a healthy X-RAID, marks removed" "grep -q \"^xraid-sb rebuilt $XN/sdb.img $XN/sda.img\$\" '$T/cmd.log' && [ -z \"\$(reasons rn)\" ] && [ ! -e '$R/var/lib/nas-raid/xraid-dirty' ] && [ ! -e '$R/var/lib/nas-raid/xraid-resync' ]"
+# (the simulated md copied nothing: no sample comparison)
+echo SAMPLES=0 >> "$R/etc/nas-raid.conf"; : > "$T/cmd.log"; nr mount 2>/dev/null >/dev/null; echo XRAID_RW=yes > "$R/etc/nas-raid.conf"
+check "then an ordinary rw mount: base first, --assume-clean" "[ \"\$(mode_of)\" = xraid-rw ] && grep -q \"^dmsetup create xr-a-s1 --table 0 [0-9]* linear $XN/sdb.img \" '$T/cmd.log' && grep -q 'mdadm --build /dev/md11 --level=1 --raid-devices=2 --assume-clean' '$T/cmd.log'"
+nr unmount 2>/dev/null >/dev/null
+# the new disk fails during the rebuild: recorded on the source; the source fails: nothing recorded
+XF=$T/rf; python3 "$HERE/make-images.py" "$XF" clean > /dev/null; "$XS" fail "$XF/sdb.img" > /dev/null; blank "$XF/sda.img"
+DISKS="$XF/sda.img $XF/sdb.img"; nr replace "$XF/sda.img" --confirm REPLACE --yes > /dev/null 2>&1
+mdstat '[U_]'; : > "$T/cmd.log"; echo "/dev/mapper/c-c /c ext4 rw 0 0" > "$R/proc/mounts"; nr watch 2>/dev/null >/dev/null; : > "$R/proc/mounts"; mdstat '[UU]'
+check "the new disk fails during the rebuild: recorded on the source (faulty), read-only" "grep -q \"^xraid-sb fail $XF/sdb.img\$\" '$T/cmd.log' && sbq '$XF/sdb.img' 'st(1) == 0' && mode_of | grep -qx xraid-ro"
+nr unmount 2>/dev/null >/dev/null
+XG=$T/rg; python3 "$HERE/make-images.py" "$XG" clean > /dev/null; "$XS" fail "$XG/sdb.img" > /dev/null; blank "$XG/sda.img"
+DISKS="$XG/sda.img $XG/sdb.img"; nr replace "$XG/sda.img" --confirm REPLACE --yes > /dev/null 2>&1
+mdstat '[_U]'; : > "$T/cmd.log"; echo "/dev/mapper/c-c /c ext4 rw 0 0" > "$R/proc/mounts"; nr watch 2>/dev/null >/dev/null; : > "$R/proc/mounts"; mdstat '[UU]'
+check "the source fails during the rebuild: nothing recorded on the incomplete new disk, read-only (resync_base_failed)" "! grep -q 'xraid-sb fail' '$T/cmd.log' && grep -q '^base_failed' '$R/var/lib/nas-raid/xraid-resync' && grep -q resync_base_failed '$R/var/run/nas-raid.mode'"
+nr unmount 2>/dev/null >/dev/null
+rm -f "$R/var/lib/nas-raid/xraid-resync" "$R/var/lib/nas-raid/xraid-dirty"; rm -rf "$R/sys/block/sda.img" "$R/sys/block/sdb.img"
+mv "$T/nrconf.rp" "$R/etc/nas-raid.conf"
 
 # ---------- md: disabled for now ----------
 DISKS="$T/big/sda.img $T/big/sdb.img"

@@ -141,7 +141,13 @@ role of a disk here (b_drive / p_drive), never from its Linux name.
 8 × 512 bytes: the ATA IDENTIFY data of each member, by `number`, as the
 2.6.17 kernel stores it after its byte-order fix-up: 16-bit words and
 32/64-bit capacities big-endian, model and serial strings in reading order
-(e.g. words 100–103 read as one 64-bit big-endian N) [bytes], sure. It holds
+(e.g. words 100–103 read as one 64-bit big-endian N) [bytes], sure. From the
+IDENTIFY data 6.18 gives (`HDIO_GET_IDENTITY`), the same slot is obtained by
+cleaning the strings as 2.6.17's `ide_fixstring` does (leading blanks
+removed, inner runs of blanks made one, NUL padding), byte-swapping words 47,
+49, 59 and 206, swapping words 60 and 61 and reversing words 100–103; the
+words that describe the drive's current settings (54–58, 59, 63, 88, 255)
+then differ only by those settings [bytes], sure (both disks of the NAS). It holds
 the **serial numbers**: never publish a dump. RAIDiator includes it when it
 compares the superblocks of the disks [dec], sure.
 
@@ -188,10 +194,11 @@ when more than one disk is missing [dec].
 |---|---|---|---|
 | Module load | nothing (reads the current superblock of each disk) | — | [dec], sure |
 | `X_RAID_START` (boot, `linuxrc`) | logs disks whose state bit 0 is 0 ("clean shutdown indicator"); clears bit 0; picks the reference superblock (most identical copies, newest ctime, right MAC), corrects the counters, takes a missing disk out (§4.5); MAC → set_uuid0 | current, then backup ("Update backup SB") | [dec][script], sure |
-| Reboot / halt | md reboot notifier → driver stop: state bit 0 = 1 | current, then backup | [GPL][dec], sure; matches [bytes] |
+| Reboot / halt | md reboot notifier → driver stop: state bit 0 = 1; `WGam` written at N − 2 on every present member (a new disk gets it here) | current, then backup | [GPL][dec], sure; matches [bytes]; `WGam` likely (kernel disassembly) |
 | Disk failure | disk state 0, counters, every section inited 0 and init_mark 0, dmap, ctime = now | backup, then current, remaining disks | [dec], sure |
-| Disk added / replaced | MBR written on a new non-mirror disk; disk state 8, size, diskid, ext_cmd, ctime = now; sync started (auto-sync) | current | [dec][script], likely |
-| Sync of a section done | inited 1, init_mark 0; at the end disk state 1, counters | current, then backup | [dec], sure |
+| Disk added / replaced | on the new disk only: sectors 0–1 zeroed and a blank `WGan` superblock (`dj_do_check`), then sectors 0–1 = zeros + the entry's p_table at 0x1C0 if it is not the parity disk (`add_drive`). **In memory only**: disk state 8, size, diskid of every member, ext_cmd, ctime = now, V = smallest present disk; sync started (auto-sync, on by default) | new disk: current pair (`WGan`) | [dec][script], sure |
+| Sync of a section done (RAID 1) | in memory only: inited 1, init_mark 0 | — | [dec], sure |
+| Rebuild over (RAID 1) | new disk state 1, working and active + 1, failed − 1; synced sections inited 1, init_mark 0; `this_disk` refreshed on the new disk only; ctime unchanged | every member in channel order: current, then backup | [dec], sure |
 | Base MBR rewritten | p_table updated in memory, saved with the next superblock write | — | [dec], likely |
 | `X_RAID_INSTALL` | utime = 1 → factory reinstall at next boot | current | [dec][script], likely |
 
@@ -232,9 +239,18 @@ when more than one disk is missing [dec].
   the sections are also marked not in sync [dec], sure.
 - More than one disk missing: the array does not start and no superblock is
   written [dec], sure.
-- A new disk: `sata.agent` sends `X_RAID_REPLACE`, `X_RAID_ADD_NO_INIT`
-  or `X_RAID_DRIVE_INIT` (zeroing) depending on the case; the disk becomes
-  `ready`, is synced, then `online` [script][dec], likely.
+- A new disk: on a two-disk X-RAID, `sata.agent` sends `X_RAID_ADD_NO_INIT
+  <channel>` (`X_RAID_REPLACE` only for a one-disk X-RAID, `X_RAID_DRIVE_INIT`
+  only for a channel without a drive line); the disk becomes `ready`, is
+  synced, then `online` [script][dec], sure. A failed disk keeps its entry
+  (present 1, state 0): the new disk takes it over, with its number, roles and
+  p_table, so the roles stay with the channel. The copy source is the base if
+  it is online, otherwise the first online disk. The new disk must be at
+  least V (a larger one is erased first: SECURITY ERASE or zero-fill); an
+  X-RAID superblock already on it is not checked, it is overwritten [dec],
+  sure. A stop during the rebuild writes the in-use superblock with the new
+  disk still `ready`: at the next start RAIDiator copies again every section
+  not in sync [dec], likely.
 - A disk must be at least `l_size + 2` sectors (visible) to be added [dec].
 - Vertical expansion (`X_RAID_EXPAND`, run from `rc3`'s `expand_xraid`):
   only when the array is complete; sections are re-created over the new
@@ -292,7 +308,8 @@ tried on disk images so far:
    would write (failed disk state 0, counters, inited 0, dmap, ctime = now),
    so that RAIDiator never reads the stale disk (§4.1) and never copies an
    old base over newer mirror data.
-5. Disk replacement and expansion: left to RAIDiator (docs/XRAID.md §6).
+5. Disk replacement (NAS off): `xraid-sb replace` and `rebuilt`
+   (docs/XRAID.md §6.1); expansion: left to RAIDiator.
 
 Tests (`package/xraid-compat/tests/test.sh`): the writer's output compared
 byte for byte with the RAIDiator superblock (only the listed fields change,

@@ -153,14 +153,15 @@ nothing is written.
 | Current superblock missing (backup only) or different from one disk to the other | read-only |
 | **Unclean shutdown** recorded by RAIDiator (bit 0 of 0x84 at 0) | with `XRAID_RW=yes`: read-write, the mirror resynchronised from the base (§4); otherwise read-only, until a successful full check |
 | **A disk is missing** or single-disk configuration | read-only on the present disk |
-| **Section not in sync** (`inited` 0: left "in use" by Linux or RAIDiator) | as an unclean shutdown; a disk rebuilding or spare: read-only |
+| **Section not in sync** (`inited` 0: left "in use" by Linux or RAIDiator) | as an unclean shutdown; a spare disk: read-only |
+| **A disk being rebuilt** (state 8 "ready", from the other, online disk: after `nas-raid replace`, or left by RAIDiator) | with `XRAID_RW=yes`: read-write, the copy started again from the online disk (`rebuild_in_progress`, §6); otherwise read-only |
 | RAIDiator counters show a failed disk, disk not present, `superblock_torn`, `inconsistent_superblock`, `reinstall_pending` (docs/XRAID-FORMAT.md §5) | read-only |
 | `xraid-sb` missing or the "in use" mark cannot be written | read-only (`no_sb_writer`, `sb_write_failed`) |
 | Section that is not a mirror (NV+ RAID 4) | read-only |
 | **Mismatched samples** at the same LBAs (compared only before a rw mount, §2.1) | read-only (`mirror_differs`) |
 | Partition that overflows the sections or V | read-only |
 | Crash **under Linux** (marker `/var/lib/nas-raid/xraid-dirty` left behind) | as an unclean shutdown; with `XRAID_RESYNC=no`: read-only, until a successful full check or quick check (§5.1) |
-| The base failed during such a resync (marker `xraid-resync` = `base_failed`) | read-only (`resync_base_failed`): nothing is recorded on the incomplete mirror; delete the marker once the disks are checked |
+| The source failed during such a resync or a rebuild (marker `xraid-resync` = `base_failed`) | read-only (`resync_base_failed`): nothing is recorded on the incomplete disk; delete the marker once the disks are checked |
 | A leg fails while writing | failure recorded on the survivor, read-only (§2.2) |
 
 Always: `xraid-info` opens the disks read-only only; the protected area is only
@@ -199,7 +200,8 @@ Only one `nas-raid` action at a time (lock).
   failed during a resync left read-only with nothing recorded.
 - The superblock writes have only been tried on disk images (§9 lists the
   experiments that validate them on the NAS).
-- Disk replacement and vertical expansion are left to RAIDiator (§6).
+- A disk is replaced with the NAS off (§6); vertical expansion is left to
+  RAIDiator.
 - Do not reassemble the md by hand with `--assume-clean`.
 - The ext3 with 16 KiB blocks is mounted by the kernel's ext4 driver: this
   needs pages at least as large as the blocks, hence the 16 KiB pages of the
@@ -318,17 +320,59 @@ Measured rates: sequential ~35 MB/s for both disks together (full verify:
 adjacent ranges) ~25–40 s, samples ~70 s: **about 2–2.5 minutes**.
 `QUICK_SAMPLES` in `/etc/nas-raid.conf` trades samples against time (256: −35 s).
 
-## 6. md: disabled for now; replacement and expansion
+## 6. Replacing a disk; expansion; md disabled
 
-`nas-raid migrate`, `create`, `add` and `grow` are refused ("md support is
-disabled for now: X-RAID only"), and so are the matching DIET actions. The
-former versions erased the end of the disks, the "WGam" mark included; without
-it RAIDiator's `linuxrc` reinstalls the NAS instead of reporting an error
-(docs/XRAID-FORMAT.md §1). A safer path that keeps section 0 is studied in
-docs/XRAID-MIGRATION.md (future work).
+### 6.1 Replacing an X-RAID disk (NAS off)
 
-**Replacing a disk or expanding the volume** is left to RAIDiator, which knows
-how to rebuild and keeps its superblock consistent:
+A failed or missing X-RAID disk is replaced under 6.18 the way RAIDiator does
+it (its `add_drive`, `dj_do_check` and the end of `dj_do_recovery`,
+docs/XRAID-FORMAT.md §4.2 and §4.5):
+
+1. Stop the NAS, put the new disk in the bay of the one it replaces, start.
+   `/c` is read-only on the remaining disk (`missing_disk`). The new disk must
+   be at least as big (visible size ≥ the X-RAID's V) and must hold no X-RAID
+   superblock.
+2. With writing allowed (`XRAID_RW=yes`), the Storage card offers "Rebuild the
+   X-RAID on /dev/sdX…" (a tick box and the word `REPLACE`); over SSH:
+   `nas-raid replace /dev/sdX --confirm REPLACE --yes`.
+3. `xraid-sb replace` writes, on the present disk then on the new one, what
+   RAIDiator's `add_drive` records: the new disk's entry "ready" (state 8)
+   with its size and its ATA IDENTIFY (`diskid`, in the byte layout of the
+   2.6.17 kernel, calibrated on the NAS's own disks), ctime = now, every
+   section not in sync, the array "in use". On the new disk it also writes
+   sectors 0–1 (zeros, and the base's partition table from the superblock if
+   the new disk is the base), its four superblock copies and the `WGam` mark.
+   The roles stay with the bay: a new base is the base.
+4. `/c` is then mounted read-write: each section is assembled on the present
+   disk alone and the new disk added to it (`mdadm --add`), so md recovers it
+   from the present disk and never reads the new one before the end (a resync
+   would take a block from the blank disk over an unreadable one of the
+   present disk). `rebuild_in_progress`; a restart is refused meanwhile.
+   Several hours on big disks.
+5. At a stop with both legs `[UU]` and idle, `xraid-sb rebuilt`: the new disk
+   online, counters 2/2/0/0, every section in sync, clean stop. A stop before
+   the end changes nothing: the next start copies everything again, under
+   6.18 or under RAIDiator (which rebuilds a disk in state 8 too).
+6. A failure during the copy: the new disk fails → recorded on the present
+   one (state 0), read-only; the present disk fails → nothing recorded on the
+   incomplete new disk, read-only (`resync_base_failed`).
+
+Differences from RAIDiator, both on the safe side: RAIDiator keeps the "ready"
+state in memory until the end of the copy (a power cut then forgets the new
+disk), and writes `WGam` on the new disk at its next stop; `xraid-sb replace`
+writes both at once.
+
+Not handled: a disk swapped while the NAS runs (hot swap: stop the NAS), and
+the disks of a Flex-RAID (RAIDiator, below). Not checked yet: RAIDiator
+starting on disks replaced this way (no spare disk so far); what is written
+follows its decompiled code. A disk that RAIDiator itself left being rebuilt
+(state 8) is rebuilt the same way at the next start under 6.18, whatever
+`XRAID_RESYNC`.
+
+### 6.2 Expansion, Flex-RAID disks
+
+**Expanding the volume** and **replacing a Flex-RAID disk** are left to
+RAIDiator, which keeps its superblocks consistent:
 
 1. On 6.18, `touch /.relay_skip_once` (board/readynas-duo-v1/relay), then
    reboot: RAIDiator starts once.
@@ -336,6 +380,15 @@ how to rebuild and keeps its superblock consistent:
    of the rebuild (`RAID_REBUILD::sync=0` in `/proc/xraid/configuration`, all
    disks `online`). Expansion likewise, one disk at a time.
 3. Reboot: the relay starts 6.18 again, which finds a clean, complete X-RAID.
+
+### 6.3 md: disabled for now
+
+`nas-raid migrate`, `create`, `add` and `grow` are refused ("md support is
+disabled for now: X-RAID only"), and so are the matching DIET actions. The
+former versions erased the end of the disks, the "WGam" mark included; without
+it RAIDiator's `linuxrc` reinstalls the NAS instead of reporting an error
+(docs/XRAID-FORMAT.md §1). A safer path that keeps section 0 is studied in
+docs/XRAID-MIGRATION.md (future work).
 
 ## 7. DIET dashboard
 
@@ -350,7 +403,7 @@ the word `WRITE`), stops the services that use `/c` for the time of a
 `nas-raid remount`, then restarts them; if a safeguard refuses, the card stays
 read-only with the reason (docs/DIET.md). API: `GET ?a=storage` (`nas-raid status
 --json`, without disk access: result cached at mount time), `POST
-?a=raid_verify|raid_quick|raid_quick_accept|xraid_rw` (`raid_quick_accept`: `confirm=ACCEPT&yes=1`) (`raid_plan`/`raid_run`: 409, md disabled), log `?a=log&f=storage`.
+?a=raid_verify|raid_quick|raid_quick_accept|raid_replace|xraid_rw` (`raid_quick_accept`: `confirm=ACCEPT&yes=1`; `raid_replace`: `disk=sdX&confirm=REPLACE&yes=1`) (`raid_plan`/`raid_run`: 409, md disabled), log `?a=log&f=storage`.
 
 ## 8. Tests on a PC (no NAS, no root)
 

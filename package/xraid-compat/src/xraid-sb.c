@@ -2,7 +2,8 @@
  * xraid-sb: updates the X-RAID superblock the way RAIDiator does, so that a
  * volume written under Linux 6.18 stays what RAIDiator expects
  * (docs/XRAID-FORMAT.md §4.2 and §5.1). The only program of xraid-compat that
- * writes to the disks; it only ever writes the four superblock copies.
+ * writes to the disks; it only ever writes the four superblock copies (and,
+ * on a replacement disk, its sectors 0-1 and the "WGam" mark).
  *
  *   xraid-sb [--dry-run] dirty DISK DISK   array in use: clean-stop bit (0x84
  *        bit 0) = 0, every section "not in sync" (inited 0, watermark 0), as
@@ -12,6 +13,18 @@
  *   xraid-sb [--dry-run] fail DISK         DISK survives, the other member
  *        failed: what RAIDiator writes when it fails a disk (state 0,
  *        counters, sections not in sync, dmap, ctime = now), on DISK only.
+ *   xraid-sb [--dry-run] [--identify FILE] replace SURVIVOR NEW CHN
+ *        NEW (a disk without X-RAID superblock, on table entry CHN: 1 = SATA 0)
+ *        takes the place of the other member, as RAIDiator's add_drive: its
+ *        entry "ready" (state 8, being rebuilt), its size and ATA IDENTIFY
+ *        (diskid), ctime = now, every section not in sync. Written on SURVIVOR,
+ *        then on NEW: sectors 0-1 (zeros, the base's partition table from the
+ *        superblock if NEW is the base), the four copies (this_disk = its
+ *        entry) and the "WGam" mark at N-2, which RAIDiator writes at its next
+ *        stop (without it, its linuxrc reinstalls the NAS). --identify: the
+ *        IDENTIFY data from FILE instead of the disk (tests).
+ *   xraid-sb [--dry-run] rebuilt SOURCE NEW  the copy SOURCE -> NEW is over:
+ *        NEW online, counters 2/2/0/0, every section in sync, clean stop.
  *
  * Refuses (exit 1, nothing written) unless every copy on every disk is a valid,
  * untorn, consistent two-disk RAID 1 superblock (and, for dirty/clean, the two
@@ -31,10 +44,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <linux/hdreg.h>
 
 #define SB_LEN  0x24E0
 #define AREA    (24 * 512)	/* each copy occupies 24 sectors */
 #define WGAO    0x5747616Fu
+#define WGAM    0x5747616Du
 
 /* N - x: current, current bis, backup, backup bis */
 static const unsigned COPY[4] = { 4096, 4072, 4048, 4024 };
@@ -195,26 +212,227 @@ static int store(struct disk *d, const unsigned char *nsb, const int *order)
 	return 0;
 }
 
+/* raw write of len bytes at lba, flushed and read back (sectors 0-1, WGam) */
+static int raw(const char *path, unsigned long long lba, const unsigned char *buf, size_t len)
+{
+	unsigned char *b, *r;
+	int w;
+	if (dry) {
+		printf("xraid-sb: %s: would write %zu bytes at sector %llu\n", path, len, lba);
+		return 0;
+	}
+	if (posix_memalign((void **)&b, 4096, len) || posix_memalign((void **)&r, 4096, len))
+		return 2;
+	memcpy(b, buf, len);
+	w = open(path, O_RDWR | O_DIRECT | O_SYNC);
+	if (w < 0 && errno == EINVAL)
+		w = open(path, O_RDWR | O_SYNC);
+	if (w < 0 || pwrite(w, b, len, (off_t)(lba * 512)) != (ssize_t)len || fsync(w)) {
+		fprintf(stderr, "xraid-sb: %s: write error at sector %llu\n", path, lba);
+		return 2;
+	}
+	if (pread(w, r, len, (off_t)(lba * 512)) != (ssize_t)len || memcmp(r, b, len)) {
+		fprintf(stderr, "xraid-sb: %s: read-back differs at sector %llu\n", path, lba);
+		return 2;
+	}
+	close(w);
+	free(b), free(r);
+	return 0;
+}
+
+/* visible size of a disk of n sectors (docs/XRAID-FORMAT.md §3.1) */
+static unsigned visible(unsigned long long n)
+{
+	if (n >= 0x575426F0ull && n <= 0x585426EFull)	/* 750 GB class */
+		return 0x575416F0u;
+	return (unsigned)(n - 0x5000);
+}
+
+/* 2.6.17 ide_fixstring: leading blanks stripped, inner runs of blanks
+ * compressed, trailing blanks stripped, padded with NULs */
+static void fixstring(unsigned char *s, int len)
+{
+	unsigned char *p = s, *end = s + len;
+	while (s != end && *s == ' ')
+		++s;
+	while (s != end && *s)
+		if (*s++ != ' ' || (s != end && *s && *s != ' '))
+			*p++ = *(s - 1);
+	while (p != end)
+		*p++ = 0;
+}
+
+/* 6.18 IDENTIFY (HDIO_GET_IDENTITY: words in CPU order, strings in reading
+ * order) -> RAIDiator's diskid slot (the 2.6.17 drive->id, calibrated on
+ * the NAS's own disks): strings fixed as 2.6.17 does, words 47/49/59/206
+ * byte-swapped, 60-61 swapped, 100-103 reversed. The words that describe
+ * the drive's current settings (54-58, 63, 88, 255) are taken as 6.18 reads
+ * them. */
+static void diskid(unsigned char *o, const unsigned char *id)
+{
+	static const int SWAB[4] = { 47, 49, 59, 206 };
+	int i;
+	memcpy(o, id, 512);
+	fixstring(o + 20, 20);		/* serial: words 10-19 */
+	fixstring(o + 46, 8);		/* firmware: 23-26 */
+	fixstring(o + 54, 40);		/* model: 27-46 */
+	for (i = 0; i < 4; i++)
+		o[2 * SWAB[i]] = id[2 * SWAB[i] + 1], o[2 * SWAB[i] + 1] = id[2 * SWAB[i]];
+	memcpy(o + 120, id + 122, 2), memcpy(o + 122, id + 120, 2);
+	for (i = 0; i < 4; i++)
+		memcpy(o + 200 + 2 * i, id + 206 - 2 * i, 2);
+}
+
+static const int CUR_FIRST[4] = { 1, 0, 3, 2 }, BACK_FIRST[4] = { 3, 2, 1, 0 };
+
+/* the survivor's superblock, with NEW in the place of the other member */
+static int replace(struct disk *sv, const char *npath, int chn, const char *idfile)
+{
+	static unsigned char nsb[SB_LEN], id[512], lba01[1024], wgam[512];
+	struct disk nw;
+	struct stat a, b;
+	unsigned char *s = nsb, *e;
+	unsigned vnew, st;
+	int f, i, rc;
+	off_t t;
+
+	memcpy(nsb, sv->c[0], SB_LEN);
+	f = other(s, sv->chn);
+	if (f < 0 || f != chn)
+		return refuse(npath, "its channel is not the other member's in the disk table");
+	e = s + 0x200 + 128 * f;
+	if (disk_state(s, sv->chn) != 1 || !disk_present(s, sv->chn))
+		return refuse(sv->path, "the surviving disk is not online");
+	st = disk_state(s, f);
+	if (disk_present(s, f) != 1 || (st != 0 && st != 1 && st != 8) || e[3] > 7)
+		return refuse(sv->path, "the other member's entry is not replaceable (taken out, spare or unknown state)");
+
+	nw.path = npath;
+	if (strchr(npath, '\'') || strchr(npath, '"') || strchr(npath, '\\'))
+		return refuse(npath, "path refused");
+	nw.fd = open(npath, O_RDONLY);
+	if (nw.fd < 0 || (t = lseek(nw.fd, 0, SEEK_END)) < 0) {
+		fprintf(stderr, "xraid-sb: %s: %s\n", npath, strerror(errno));
+		return 2;
+	}
+	if (!fstat(nw.fd, &a) && !fstat(sv->fd, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_rdev == b.st_rdev)
+		return refuse(npath, "the new disk is the surviving disk");
+	nw.n = (unsigned long long)t / 512;
+	if (nw.n < 0x200000 || nw.n > 0xFFFFFFFFull)
+		return refuse(npath, "size not handled (less than 1 GiB, or 2 TiB and more)");
+	vnew = visible(nw.n);
+	if (vnew < be32(s + 0x20))
+		return refuse(npath, "smaller than the X-RAID's visible size");
+	for (i = 0; i < 4; i++) {
+		if (posix_memalign((void **)&nw.c[i], 4096, AREA))
+			return 2;
+		if (pread(nw.fd, nw.c[i], AREA, (off_t)((nw.n - COPY[i]) * 512)) != AREA) {
+			fprintf(stderr, "xraid-sb: %s: read error\n", npath);
+			return 2;
+		}
+		/* an X-RAID superblock: only one of this replacement, interrupted */
+		if (be32(nw.c[i]) == WGAO && (be32(nw.c[i] + 0x14) != be32(s + 0x14) || nw.c[i][0x1460 + 2] != f
+		    || disk_state(nw.c[i], f) != 8))
+			return refuse(npath, "the new disk holds an X-RAID superblock (erase its end first if it is really to be reused)");
+	}
+	if (idfile) {
+		FILE *fi = fopen(idfile, "rb");
+		if (!fi || fread(id, 1, 512, fi) != 512) {
+			fprintf(stderr, "xraid-sb: %s: cannot read IDENTIFY data\n", idfile);
+			return 2;
+		}
+		fclose(fi);
+	} else if (ioctl(nw.fd, HDIO_GET_IDENTITY, id)) {
+		fprintf(stderr, "xraid-sb: %s: IDENTIFY: %s\n", npath, strerror(errno));
+		return 2;
+	}
+
+	/* as add_drive: the entry keeps number, roles and partition table */
+	put32(e + 0x10, 8);
+	put32(e + 0x58, vnew);
+	diskid(s + 0x14E0 + 512 * e[3], id);
+	if (!(id[2 * 83] << 8 & 0x400))		/* word 83 bit 10: LBA48 */
+		s[0x31] = 0;
+	put32(s + 0x18, (unsigned)time(NULL));
+	s[0x33] = 0;
+	put32(s + 0x88, 1), put32(s + 0x8C, 1), put32(s + 0x90, 1), put32(s + 0x94, 0);
+	put32(s + 0x84, be32(s + 0x84) & ~1u);	/* in use until the copy is over */
+	sections(s, 0, 1 << (sv->chn - 1) | 1 << (f - 1));
+	if ((rc = store(sv, nsb, CUR_FIRST)))
+		return rc;
+
+	memset(lba01, 0, sizeof(lba01));
+	if (e[1])				/* the base: its MBR from p_table */
+		memcpy(lba01 + 0x1C0, e + 0x18, 64);
+	memcpy(s + 0x1460, e, 128);		/* this_disk of the new disk */
+	memset(nw.c[0] + SB_LEN, 0, AREA - SB_LEN);
+	memset(wgam, 0, sizeof(wgam));
+	put32(wgam, WGAM);
+	/* WGam before the copies: never an X-RAID disk without it */
+	if ((rc = raw(npath, 0, lba01, sizeof(lba01))) || (rc = raw(npath, nw.n - 2, wgam, sizeof(wgam))))
+		return rc;
+	return store(&nw, nsb, CUR_FIRST);
+}
+
+/* the copy SOURCE -> NEW is over */
+static int rebuilt(struct disk *D)
+{
+	static unsigned char nsb[SB_LEN];
+	int i, rc = 0;
+	const unsigned char *s = D[0].c[0];
+	if (D[0].chn == D[1].chn)
+		return refuse(D[1].path, "the two disks are on the same channel");
+	if (memcmp(D[0].c[0], D[1].c[0], 0x1460) || memcmp(D[0].c[0] + 0x14E0, D[1].c[0] + 0x14E0, SB_LEN - 0x14E0))
+		return refuse(D[1].path, "the superblocks of the two disks differ");
+	if (disk_state(s, D[0].chn) != 1 || disk_state(s, D[1].chn) != 8 || !disk_present(s, D[0].chn) || !disk_present(s, D[1].chn))
+		return refuse(D[1].path, "not a disk being rebuilt from an online one");
+	if (D[0].chn > D[1].chn) {		/* channel order, like RAIDiator */
+		struct disk t = D[0];
+		D[0] = D[1], D[1] = t;
+	}
+	for (i = 0; i < 2 && !rc; i++) {
+		memcpy(nsb, D[i].c[0], SB_LEN);
+		put32(nsb + 0x200 + 128 * D[0].chn + 0x10, 1);
+		put32(nsb + 0x200 + 128 * D[1].chn + 0x10, 1);
+		put32(nsb + 0x1460 + 0x10, 1);
+		put32(nsb + 0x88, 2), put32(nsb + 0x8C, 2), put32(nsb + 0x90, 0), put32(nsb + 0x94, 0);
+		put32(nsb + 0x84, be32(nsb + 0x84) | 1);
+		sections(nsb, 1, 1 << (D[0].chn - 1) | 1 << (D[1].chn - 1));
+		rc = store(&D[i], nsb, CUR_FIRST);
+	}
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
 	static struct disk D[2];
 	static unsigned char nsb[SB_LEN];
-	static const int CUR_FIRST[4] = { 1, 0, 3, 2 }, BACK_FIRST[4] = { 3, 2, 1, 0 };
-	const char *cmd;
-	int nd, i, rc = 0;
+	const char *cmd, *idfile = NULL;
+	int nd, i, rc = 0, ready;
 
 	argc--, argv++;
 	if (argc && !strcmp(argv[0], "--dry-run"))
 		dry = 1, argc--, argv++;
+	if (argc > 1 && !strcmp(argv[0], "--identify"))
+		idfile = argv[1], argc -= 2, argv += 2;
 	if (argc < 2)
 		goto usage;
 	cmd = argv[0];
 	nd = argc - 1;
-	if (!(((!strcmp(cmd, "dirty") || !strcmp(cmd, "clean")) && nd == 2) || (!strcmp(cmd, "fail") && nd == 1)))
+	if (!strcmp(cmd, "replace")) {
+		if (nd != 3 || (strcmp(argv[3], "1") && strcmp(argv[3], "2")))
+			goto usage;
+		if (load(&D[0], argv[1]) || check(&D[0]))
+			return 1;
+		return replace(&D[0], argv[2], atoi(argv[3]), idfile);
+	}
+	if (!(((!strcmp(cmd, "dirty") || !strcmp(cmd, "clean") || !strcmp(cmd, "rebuilt")) && nd == 2) || (!strcmp(cmd, "fail") && nd == 1)))
 		goto usage;
 	for (i = 0; i < nd; i++)
 		if (load(&D[i], argv[i + 1]) || check(&D[i]))
 			return 1;
+	if (cmd[0] == 'r')
+		return rebuilt(D);
 
 	if (nd == 1) {		/* fail: the other member failed, recorded on the survivor */
 		unsigned char *s = nsb;
@@ -243,10 +461,13 @@ int main(int argc, char **argv)
 		return refuse(D[1].path, "the two disks are not one base and one mirror");
 	if (memcmp(D[0].c[0], D[1].c[0], 0x1460) || memcmp(D[0].c[0] + 0x14E0, D[1].c[0] + 0x14E0, SB_LEN - 0x14E0))
 		return refuse(D[1].path, "the superblocks of the two disks differ");
+	/* dirty also on a disk being rebuilt (state 8) from an online one: a stop
+	 * before the end of the copy then makes RAIDiator copy every section again */
+	ready = cmd[0] == 'd' && disk_state(D[0].c[0], D[0].chn) + disk_state(D[0].c[0], D[1].chn) == 9;
 	for (i = 0; i < 2; i++)
-		if (disk_state(D[0].c[0], D[i].chn) != 1 || disk_present(D[0].c[0], D[i].chn) != 1)
+		if ((disk_state(D[0].c[0], D[i].chn) != 1 && !ready) || disk_present(D[0].c[0], D[i].chn) != 1)
 			return refuse(D[i].path, "disk not online in the superblock");
-	if (be32(D[0].c[0] + 0x88) != 2 || be32(D[0].c[0] + 0x8C) != 2 || be32(D[0].c[0] + 0x90) || be32(D[0].c[0] + 0x94))
+	if (!ready && (be32(D[0].c[0] + 0x88) != 2 || be32(D[0].c[0] + 0x8C) != 2 || be32(D[0].c[0] + 0x90) || be32(D[0].c[0] + 0x94)))
 		return refuse(D[0].path, "RAIDiator counters show a degraded array");
 	/* channel order, like RAIDiator */
 	if (D[0].chn > D[1].chn) {
@@ -263,6 +484,7 @@ int main(int argc, char **argv)
 	}
 	return rc;
 usage:
-	fprintf(stderr, "usage: xraid-sb [--dry-run] dirty|clean DISK DISK | fail SURVIVING_DISK\n");
+	fprintf(stderr, "usage: xraid-sb [--dry-run] dirty|clean DISK DISK | fail SURVIVING_DISK\n"
+		"       xraid-sb [--dry-run] [--identify FILE] replace SURVIVOR NEW 1|2 | rebuilt SOURCE NEW\n");
 	return 2;
 }

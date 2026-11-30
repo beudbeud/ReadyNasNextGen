@@ -26,6 +26,10 @@
 #   nas-raid watch                         read-write X-RAID or Flex-RAID RAID 1: a failed
 #                                          leg is recorded in the superblock, the volume
 #                                          goes read-only (S35storage)
+#   nas-raid replace NEW                   X-RAID with one disk missing (cold swap):
+#                                          NEW takes its place and is rebuilt from
+#                                          the other one, /c read-write meanwhile
+#                                          (--confirm REPLACE --yes; XRAID_RW=yes)
 #   nas-raid migrate|create|add|grow       refused: md support is disabled for now
 # Options: --dry-run (prints the commands without doing anything),
 #          --confirm PHRASE and --yes (double confirmation of repair, quick-accept).
@@ -46,7 +50,9 @@
 # NAS_RAID_BIN first in PATH, NAS_RAID_RUN / NAS_RAID_STATE / NAS_RAID_CONF
 # for the state, log and settings, NAS_RAID_MNT where the Flex-RAID volumes
 # are mounted and NAS_RAID_VG_PATTERN the VG names accepted there (only with
-# NAS_RAID_MNT: never a test volume at the root). Unset: the NAS's own paths.
+# NAS_RAID_MNT: never a test volume at the root), NAS_RAID_CHANNELS the SATA
+# channel of fake disks ("DISK:ENTRY ...", 1 = SATA 0, for replace). Unset:
+# the NAS's own paths.
 set -u
 R=${NAS_RAID_ROOT:-}
 export PATH=${NAS_RAID_BIN:+$NAS_RAID_BIN:}${R:+$R/bin:}/bin:/sbin:/usr/bin:/usr/sbin
@@ -156,7 +162,19 @@ analyse() {
 	[ $# -gt 0 ] || return 0
 	output=$(xraid-info --samples "${SMP:-0}" "$@") || die "xraid-info failed"
 	eval "$output"
+	roles
 }
+# legs of the md: SRC first (the source of a resync), DST second. The base
+# and the mirror, except while a replacement disk is rebuilt (XR_REBUILD):
+# then the other, online member is the source, whichever its role.
+roles() {
+	SRC=$XR_BASE; DST=$XR_MIRROR
+	if [ -n "${XR_REBUILD:-}" ]; then
+		DST=$XR_REBUILD
+		if [ "$XR_REBUILD" = "$XR_BASE" ]; then SRC=$XR_MIRROR; else SRC=$XR_BASE; fi
+	fi
+}
+SRC=; DST=; XR_REBUILD=
 
 # Persistent marks: xraid-dirty = assembled rw (removed on clean shutdown,
 # stays after a power loss); xraid-verified = "ID CTIME" of a successful full
@@ -187,6 +205,16 @@ decide() {
 	if grep -q '^base_failed' "$RESYNC_MARK" 2>/dev/null; then
 		MODE=ro; WHY="${WHY:+$WHY }resync_base_failed"; return
 	fi
+	# a replacement disk being rebuilt (nas-raid replace): rw, md copies the
+	# online member onto it while the volume is in use, resumed from the
+	# start after any stop, as RAIDiator does
+	if [ -n "$XR_REBUILD" ]; then
+		only=1
+		for r in $WHY; do case $r in unclean_shutdown|sync_in_progress|unclean_shutdown_linux|degraded|disk_not_online) ;; *) only= ;; esac; done
+		if [ -n "$only" ] && [ "$XRAID_RW" = yes ]; then MODE=rw; RESYNC=1; WHY=rebuild_in_progress
+		else MODE=ro; WHY="${WHY:+$WHY }rebuild_in_progress"; fi
+		return
+	fi
 	if [ "$MODE" = ro ] && [ "$XRAID_RW" = yes ] && [ "$XRAID_RESYNC" = yes ] && [ -n "$XR_MIRROR" ] && [ -n "$WHY" ]; then
 		only=1
 		for r in $WHY; do case $r in unclean_shutdown|sync_in_progress|unclean_shutdown_linux) ;; *) only= ;; esac; done
@@ -206,15 +234,28 @@ assemble_xraid() {	# $1 = rw | ro
 		[ -n "$DRY_RUN" ] || rm -f "$QUICK_OK"
 		write "$DIRTY" "$(date +%s)"
 		clean=--assume-clean
-		if [ -n "$RESYNC" ]; then clean=; write "$RESYNC_MARK" "$(date +%s)"; log "X-RAID: unclean stop: the mirror is resynchronised from the base while in use"; fi
+		if [ -n "$RESYNC" ]; then
+			clean=; write "$RESYNC_MARK" "$(date +%s)"
+			if [ -n "$XR_REBUILD" ]; then log "X-RAID: $DST rebuilt from $SRC while in use"
+			else log "X-RAID: unclean stop: the mirror is resynchronised from the base while in use"; fi
+		fi
 		[ -n "$DRY_RUN" ] || sync
 		while [ $i -lt "$XR_NR_SECTIONS" ]; do
 			eval "set -- \$XR_S$i"
-			x dmsetup create "xr-a-s$i" --table "0 $2 linear $XR_BASE $1" || return 1
-			x dmsetup create "xr-b-s$i" --table "0 $2 linear $XR_MIRROR $1" || return 1
-			# base first: source of a "repair"
-			x mdadm --build "/dev/md1$i" --level=1 --raid-devices=2 $clean \
-				"/dev/mapper/xr-a-s$i" "/dev/mapper/xr-b-s$i" || return 1
+			x dmsetup create "xr-a-s$i" --table "0 $2 linear $SRC $1" || return 1
+			x dmsetup create "xr-b-s$i" --table "0 $2 linear $DST $1" || return 1
+			# source first (the base, or the online member during a rebuild): source of a resync or "repair"
+			if [ -n "$XR_REBUILD" ]; then
+				# a replacement disk: added as a spare, md recovers it from
+				# the source alone and never reads it before (a resync could
+				# take a block from the blank disk over an unreadable one)
+				x mdadm --build "/dev/md1$i" --level=1 --raid-devices=2 --assume-clean \
+					"/dev/mapper/xr-a-s$i" missing || return 1
+				x mdadm "/dev/md1$i" --add "/dev/mapper/xr-b-s$i" || return 1
+			else
+				x mdadm --build "/dev/md1$i" --level=1 --raid-devices=2 $clean \
+					"/dev/mapper/xr-a-s$i" "/dev/mapper/xr-b-s$i" || return 1
+			fi
 			i=$((i + 1))
 		done
 	fi
@@ -260,13 +301,15 @@ disassemble_xraid() {
 }
 
 # md_one mdN: ok | busy (missing, resync/repair running) | base_failed (first
-# leg) | mirror_failed (second leg) | both_failed
+# leg: SRC) | mirror_failed (second leg: DST) | both_failed
 md_one() {
 	map=$(awk -v n="$1" '$1 == n { f = 1; next } f && /blocks/ { print $NF; exit }' "$R/proc/mdstat" 2>/dev/null)
 	case "$map" in
 	"[UU]") read -r act 2>/dev/null < "$R/sys/block/$1/md/sync_action" || act=unknown
 		if [ "$act" = idle ]; then echo ok; else echo busy; fi ;;
-	"[U_]") echo mirror_failed ;;
+	"[U_]") read -r act 2>/dev/null < "$R/sys/block/$1/md/sync_action" || act=unknown
+		# a replacement disk being recovered is not in sync yet
+		if [ "$act" = recover ]; then echo busy; else echo mirror_failed; fi ;;
 	"[_U]") echo base_failed ;;
 	"[__]") echo both_failed ;;
 	*) echo busy ;;
@@ -294,14 +337,18 @@ md_health() {
 # start, and Linux stays read-only until a successful nas-raid verify.
 sb_after_rw() {
 	case "$HEALTH" in
-	ok) if [ -z "$NOCLEAN" ] && x xraid-sb clean "$XR_BASE" "$XR_MIRROR"; then
+	ok) if [ -n "$XR_REBUILD" ]; then
+		if [ -z "$NOCLEAN" ] && x xraid-sb rebuilt "$SRC" "$DST"; then
+			[ -n "$DRY_RUN" ] || rm -f "$DIRTY" "$RESYNC_MARK"; log "X-RAID: $DST rebuilt: both disks online"
+		else log "X-RAID superblock left as it was: the rebuild resumes at next mount"; fi
+	    elif [ -z "$NOCLEAN" ] && x xraid-sb clean "$XR_BASE" "$XR_MIRROR"; then
 		[ -n "$DRY_RUN" ] || rm -f "$DIRTY" "$RESYNC_MARK"
 	    else log "X-RAID superblock left dirty: rw refused at next mount"; fi ;;
-	mirror_failed) log "X-RAID: mirror leg failed, recorded on the base"; x_ xraid-sb fail "$XR_BASE" ;;
+	mirror_failed) log "X-RAID: $DST failed, recorded on $SRC"; x_ xraid-sb fail "$SRC" ;;
 	base_failed) if [ -e "$RESYNC_MARK" ]; then
-		log "X-RAID: base leg failed while the mirror was being resynchronised: nothing recorded (the mirror is incomplete), superblock left dirty"
+		log "X-RAID: $SRC failed while $DST was being resynchronised: nothing recorded ($DST is incomplete), superblock left dirty"
 		write "$RESYNC_MARK" "base_failed $(date +%s)"
-	    else log "X-RAID: base leg failed, recorded on the mirror"; x_ xraid-sb fail "$XR_MIRROR"; fi ;;
+	    else log "X-RAID: $SRC failed, recorded on $DST"; x_ xraid-sb fail "$DST"; fi ;;
 	*) log "X-RAID md $HEALTH at shutdown: superblock left dirty, rw refused at next mount" ;;
 	esac
 	return 0
@@ -671,12 +718,13 @@ watch() {
 	awk '/^md1[0-6] :/ { n = 1; next } n && /blocks/ { if ($NF ~ /_/) f = 1; n = 0 } END { exit !f }' "$R/proc/mdstat" 2>/dev/null || return 0
 	lock
 	analyse; md_health
+	[ "$HEALTH" = busy ] && return 0	# a replacement disk being recovered
 	log "X-RAID: md degraded while writing ($HEALTH): going read-only"
 	case "$HEALTH" in
-	mirror_failed) x_ xraid-sb fail "$XR_BASE" ;;
-	base_failed) if [ -e "$RESYNC_MARK" ]; then log "X-RAID: base failed during the resync: the mirror is incomplete, nothing recorded"
+	mirror_failed) x_ xraid-sb fail "$SRC" ;;
+	base_failed) if [ -e "$RESYNC_MARK" ]; then log "X-RAID: $SRC failed during the resync: $DST is incomplete, nothing recorded"
 			write "$RESYNC_MARK" "base_failed $(date +%s)"
-		else x_ xraid-sb fail "$XR_MIRROR"; fi ;;
+		else x_ xraid-sb fail "$DST"; fi ;;
 	esac
 	services stop
 	if mounted "$DATA" && ! x umount "$DATA"; then
@@ -855,6 +903,50 @@ repair() {
 	log "repair started (cat /proc/mdstat); then: nas-raid verify"
 }
 
+# ---------- replacing a disk (cold swap, docs/XRAID.md §6) ----------
+# table entry of a SATA disk (1 = SATA 0): its SCSI host under 6.18
+chn_of() {
+	for c in ${NAS_RAID_CHANNELS:-}; do [ "${c%:*}" = "$1" ] && { echo "${c##*:}"; return; }; done
+	h=$(readlink -f "$R/sys/block/${1##*/}/device" 2>/dev/null | sed -n 's|.*/host\([0-9]*\)/.*|\1|p')
+	[ -n "$h" ] && echo $((h + 1))
+}
+# An X-RAID with one disk present and a disk without X-RAID superblock on the
+# other channel: what RAIDiator does when a disk is added (add_drive), written
+# by xraid-sb replace; the next mount rebuilds it from the present one.
+replace() {
+	set -- $ARGS
+	[ $# -eq 1 ] || die "replace: give the new disk (e.g. /dev/sda)"
+	NEW=$1; sata_disk "$NEW"
+	[ "$XRAID_RW" = yes ] || die "replace: writing on the X-RAID must be allowed (XRAID_RW=yes)"
+	SMP=0; analyse
+	[ "$XR_MODE" != none ] || die "replace: no X-RAID ($XR_REASONS)"
+	# again on the same disk: a replacement cut off before its end
+	[ -z "$XR_REBUILD" ] || [ "$XR_REBUILD" = "$NEW" ] || die "replace: $XR_REBUILD is already being rebuilt"
+	if [ -n "$XR_REBUILD" ]; then SV=$SRC
+	elif [ -n "$XR_BASE" ] && [ -z "$XR_MIRROR" ]; then SV=$XR_BASE
+	elif [ -n "$XR_MIRROR" ] && [ -z "$XR_BASE" ]; then SV=$XR_MIRROR
+	else die "replace: an X-RAID with exactly one of its disks present is needed (base ${XR_BASE:-none}, mirror ${XR_MIRROR:-none})"; fi
+	[ "$NEW" != "$SV" ] || die "replace: $NEW is the X-RAID disk that is present"
+	for r in $XR_REASONS; do
+		case $r in missing_disk|degraded|degraded_section|sync_in_progress|unclean_shutdown|mbr_rebuilt|disk_not_online) ;; *) die "replace impossible: $r" ;; esac
+	done
+	chn=$(chn_of "$NEW"); [ -n "$chn" ] || die "replace: SATA channel of $NEW unknown"
+	model=$(cat "$R/sys/block/${NEW##*/}/device/model" 2>/dev/null | sed 's/ *$//')
+	confirm REPLACE "Everything on $NEW (${model:-disk}, $(( $(cat "$R/sys/block/${NEW##*/}/size" 2>/dev/null || echo 0) / 2000000 )) GB) is lost: it takes the place of the missing X-RAID disk and is rebuilt from $SV (several hours; /c stays usable)."
+	current_mode
+	services stop
+	if mounted "$DATA" && ! x umount "$DATA"; then services start; die "$DATA is busy (open files): nothing done"; fi
+	do_unmount
+	log "X-RAID: $NEW (channel $((chn - 1))) replaces the missing disk, rebuilt from $SV"
+	if ! x xraid-sb replace "$SV" "$NEW" "$chn"; then
+		log "X-RAID: replacement refused or failed (xraid-sb)"
+		do_mount; services start
+		die "replace: xraid-sb replace failed (storage log)"
+	fi
+	do_mount
+	services start
+}
+
 # md support is disabled for now (docs/XRAID-MIGRATION.md)
 md_disabled() {
 	die "md support is disabled for now: X-RAID only. ($CMD refused: the former migrate/create erased the end of the disks, \"WGam\" mark included, after which RAIDiator's linuxrc reinstalls the NAS; see docs/XRAID-MIGRATION.md)"
@@ -918,6 +1010,7 @@ quick-verify) lock; legacy_state; quick_verify ;;
 quick-accept) lock; legacy_state; quick_accept ;;
 decide) legacy_state; analyse; decide; echo "$MODE${WHY:+ $WHY}" ;;
 repair) lock; legacy_state; repair ;;
+replace) lock; legacy_state; replace ;;
 watch) watch ;;
 migrate|create|add|grow) md_disabled ;;
 *) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
