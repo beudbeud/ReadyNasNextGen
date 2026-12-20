@@ -985,7 +985,8 @@ function render(s){
   setHtml($('#bays'), front.join(''));
   setHtml($('#dkl'), rows.join(''));
   const degraded = s.md.filter(m=>!mdOk(m)).map(m=>mdLabel(m)+(m.state?' ('+m.state+')':''));
-  const fanStop = s.fan!=null && s.pwm>0 && s.fan<300;
+  // a low setpoint may not turn the fan at all (45 does not, 60 does on a Duo v1): same threshold as diet-hwmon
+  const fanStop = s.fan!=null && s.pwm>=80 && s.fan<300;
   critText = [degraded.length ? t('RAID degraded: {0}', degraded.join(', ')) : '', fanStop ? t('Fan stopped? {0} rpm', s.fan) : ''].filter(Boolean).join(' — ');
   warnText = smartAl.length ? t('Disk to watch: {0}', smartAl.join(', ')) : '';
   // the useful place: the storage page for the RAID and the disks, the fan settings otherwise
