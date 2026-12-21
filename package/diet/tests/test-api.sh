@@ -1157,6 +1157,14 @@ check "diet-hwmon: history written" 'grep -q " 45 1800 120$" "$R"/var/run/hwmon.
 check "diet-hwmon: alert logged and sent" 'grep -q "RAID degraded" "$R"/var/run/alert.last && grep -q "ALERT" "$R"/var/log/diet.log && grep -q "curl .*sendMessage" "$R"/cmd.log'
 check "diet-hwmon: SMART by smart-lite -s, disk in standby left alone (previous reading kept)" 'grep -qx "health=PASSED realloc=0 pending=2 uncorr=2 hours=2551 cycles=369 celsius=33" "$R"/var/run/smart.sda && [ "$(cat "$R"/var/run/smart.sdb)" = "health=PASSED realloc=0 pending=0 uncorr=0 hours=7" ] && grep -q "^smart-lite -s /dev/sdb$" "$R"/cmd.log && ! grep -q "^smart-lite -f /dev/sdb" "$R"/cmd.log'
 check "diet-hwmon: SMART problems in the alert" 'grep -q "sda : 2 pending sectors, 2 unreadable sectors" "$R"/var/run/alert.last'
+# a fan that stands still at a low setpoint (45: below its start level) is not an alert; at a high setpoint it is
+echo "temp=41 disks=41 fan=0 pwm=45" > "$R"/var/run/fan.state
+PATH="$R/bin:$PATH" DIET_ONCE=1 $SH "$SRC"/usr/sbin/diet-hwmon
+check "diet-hwmon: fan at 0 rpm with a low setpoint (45): no fan alert" '! grep -q "fan at" "$R"/var/run/alert.last'
+echo "temp=45 disks=45 fan=0 pwm=120" > "$R"/var/run/fan.state
+PATH="$R/bin:$PATH" DIET_ONCE=1 $SH "$SRC"/usr/sbin/diet-hwmon
+check "diet-hwmon: fan at 0 rpm with a high setpoint (120): fan alert" 'grep -q "fan at 0 rpm" "$R"/var/run/alert.last'
+echo "temp=45 disks=41 fan=1800 pwm=120" > "$R"/var/run/fan.state
 
 # ---------- real lighttpd (host build: LIGHTTPD=/path/to/lighttpd, otherwise lighttpd from PATH; skipped if absent) ----------
 # lighttpd.conf of the NAS with only paths, port and the :80 redirect changed:
